@@ -261,7 +261,22 @@ function resolveCushionCollisions(
 
           b.vx = outVx;
           b.vz = outVz;
-          b.wy *= 0.55;
+          b.wy *= 0.62;
+
+          // Reflect normal rolling spin axis cleanly off the elevated cushion nose!
+          // Without this, a rolling ball rebounds with backwards spin and MU_SLIDE kills ~60–70% of its speed!
+          const prevNormalRoll = b.wx * seg.nz - b.wz * seg.nx;
+          const outNormalSpeed = outVx * seg.nx + outVz * seg.nz;
+          const outTangSpeed = outVx * tx + outVz * tz;
+          // Natural roll flips smoothly with rebound; topspin keeps lively roll, heavy backspin checks gently
+          const targetNormalRoll = outNormalSpeed / BALL_RADIUS;
+          const outNormalRoll =
+            targetNormalRoll * 0.72 + (-prevNormalRoll * 0.72) * 0.28;
+          const outTangRoll =
+            (outTangSpeed / BALL_RADIUS) * 0.78 + (b.wx * seg.nx + b.wz * seg.nz) * 0.22;
+          b.wx = outNormalRoll * seg.nz + outTangRoll * seg.nx;
+          b.wz = -outNormalRoll * seg.nx + outTangRoll * seg.nz;
+
           collided = true;
         }
       }
@@ -775,8 +790,8 @@ export function predictShot(
     const elevRad = (Math.max(0, Math.min(82, shot.elevationDeg)) * Math.PI) / 180;
     const horizFactor = 0.36 + 0.64 * Math.cos(elevRad);
     // Sliding-to-rolling speed factor (backspin needs slightly more push to reach, topspin needs less)
-    const spinLossFactor = shot.spinY < 0 ? 1.42 - shot.spinY * 0.25 : 1.38 - shot.spinY * 0.16;
-    const minRollSpeed = Math.sqrt(2 * 0.0145 * GRAVITY * cueTravelDist);
+    const spinLossFactor = shot.spinY < 0 ? 1.38 - shot.spinY * 0.22 : 1.32 - shot.spinY * 0.14;
+    const minRollSpeed = Math.sqrt(2 * MU_ROLL * GRAVITY * cueTravelDist);
     const minLaunchSpeed = (minRollSpeed * spinLossFactor + 0.06) / horizFactor;
     const normalized = Math.max(
       0,
