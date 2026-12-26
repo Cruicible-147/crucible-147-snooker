@@ -85,7 +85,8 @@ export function chooseBotShot(frame: FrameState, difficulty: BotDifficulty): Sho
       if (score > bestScore) {
         bestScore = score;
         const angle = Math.atan2(cgz, cgx);
-        const idealPower = Math.min(0.86, Math.max(0.28, 0.24 + (cgDist + tpDist) * 0.14 + (1 - alignment) * 0.18));
+        // Calibrated for MAX_SHOT_SPEED = 8.8 m/s (POWER_CURVE_EXP = 1.48)
+        const idealPower = Math.min(0.68, Math.max(0.24, 0.22 + (cgDist + tpDist) * 0.095 + (1 - alignment) * 0.14));
         bestShot = {
           aimAngle: angle,
           power: idealPower,
@@ -114,7 +115,7 @@ export function chooseBotShot(frame: FrameState, difficulty: BotDifficulty): Sho
     const angle = Math.atan2(chosen.z - cue.z, chosen.x - cue.x);
     bestShot = {
       aimAngle: angle,
-      power: Math.min(0.55, Math.max(0.28, 0.22 + dReal * 0.14)),
+      power: Math.min(0.46, Math.max(0.22, 0.20 + dReal * 0.09)),
       spinX: 0,
       spinY: 0,
       elevationDeg: 0,
@@ -123,11 +124,11 @@ export function chooseBotShot(frame: FrameState, difficulty: BotDifficulty): Sho
 
   // Apply realistic difficulty variance
   const angleSpread = difficulty === 'CLUB' ? 0.045 : difficulty === 'COUNTY' ? 0.018 : 0.005;
-  const powerSpread = difficulty === 'CLUB' ? 0.12 : difficulty === 'COUNTY' ? 0.05 : 0.02;
+  const powerSpread = difficulty === 'CLUB' ? 0.08 : difficulty === 'COUNTY' ? 0.035 : 0.015;
 
   return {
     ...bestShot,
     aimAngle: bestShot.aimAngle + (Math.random() - 0.5) * angleSpread,
-    power: Math.max(0.2, Math.min(0.95, bestShot.power + (Math.random() - 0.5) * powerSpread)),
+    power: Math.max(0.18, Math.min(0.85, bestShot.power + (Math.random() - 0.5) * powerSpread)),
   };
 }

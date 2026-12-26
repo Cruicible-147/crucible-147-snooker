@@ -71,6 +71,7 @@ export function App() {
   }));
   const [shotInput, setShotInput] = useState<ShotInput>(DEFAULT_SHOT);
   const [cuePullPower, setCuePullPower] = useState(0);
+  const [lastShotPower, setLastShotPower] = useState<number | null>(null);
   const [cameraMode, setCameraMode] = useState<CameraMode>('PLAYER');
   const [muted, setMuted] = useState(false);
   const [showSpinPad, setShowSpinPad] = useState(true);
@@ -166,6 +167,7 @@ export function App() {
         if (sourceFrame.currentPlayer !== localIdx) return;
         mpRef.current?.send({ type: 'SHOT', input, byPlayer: localIdx });
       }
+      setLastShotPower(input.power);
       executeShotInternal(input, sourceFrame);
     },
     [executeShotInternal, netRole]
@@ -394,7 +396,7 @@ export function App() {
 
       let moving = true;
       let steps = 0;
-      while (accumulator >= PHYSICS_DT && steps < 18) {
+      while (accumulator >= PHYSICS_DT && steps < 32) {
         moving = stepPhysics(ballsRef.current, PHYSICS_DT, simSummaryRef.current, {
           onBallCollision: (spd) => {
             if (now - lastBallSound > 24 && spd > 0.1) {
@@ -453,7 +455,7 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [frame, executeShotInternal]);
 
-  // Live curved trajectory prediction (includes spin & cue elevation massé!)
+  // Live curved trajectory prediction (includes spin, massé, cushion-stop, and live reach!)
   const prediction = useMemo(() => {
     if (frame.phase !== 'AIMING' && frame.phase !== 'BALL_IN_HAND') {
       return {
@@ -464,12 +466,45 @@ export function App() {
         objectPath: [],
         postCuePath: [],
         isLegalFirstHit: true,
+        hitCushionBeforeBall: false,
+        cueStopPoint: null,
+        canReachTarget: true,
+        minPowerToReach: null,
+        recommendedPower: null,
       };
     }
-    return predictShot(frame.balls, shotInput, (color) =>
-      frame.mode === 'PRACTICE' ? true : isColorLegal(frame, color)
+    return predictShot(
+      frame.balls,
+      shotInput,
+      (color) => (frame.mode === 'PRACTICE' ? true : isColorLegal(frame, color)),
+      cuePullPower
     );
-  }, [frame, shotInput]);
+  }, [frame, shotInput, cuePullPower]);
+
+  // Desktop keyboard precision aiming (ArrowLeft/Right = 0.02° micro step, Shift = 0.18° fast)
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
+      const curr = frameRef.current;
+      const myTurn =
+        curr.mode === 'ONLINE_1V1'
+          ? curr.currentPlayer === (netRole === 'HOST' ? 0 : 1)
+          : !(curr.mode === 'BOT' && curr.currentPlayer === 1);
+      if (!myTurn || (curr.phase !== 'AIMING' && curr.phase !== 'BALL_IN_HAND')) return;
+
+      if (e.key === 'ArrowLeft' || e.key === 'a' || e.key === 'A') {
+        e.preventDefault();
+        const step = e.shiftKey ? 0.0032 : 0.00035;
+        setShotInput((prev) => ({ ...prev, aimAngle: prev.aimAngle - step }));
+      } else if (e.key === 'ArrowRight' || e.key === 'd' || e.key === 'D') {
+        e.preventDefault();
+        const step = e.shiftKey ? 0.0032 : 0.00035;
+        setShotInput((prev) => ({ ...prev, aimAngle: prev.aimAngle + step }));
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, [netRole]);
 
   // Handlers
   const handleAimDrag = useCallback((deltaRad: number) => {
@@ -761,11 +796,16 @@ export function App() {
         </div>
       )}
 
-      {/* RIGHT SIDE: Real-Time Pull-Back Cue Stick */}
+      {/* RIGHT SIDE: Real-Time Pull-Back Cue Stick with Power Learning Markers */}
       {frame.phase !== 'MENU' && (
         <div className="fixed right-3 bottom-20 sm:bottom-5 z-20">
           <CuePowerControl
             power={cuePullPower}
+            minPowerToReach={prediction.minPowerToReach}
+            recommendedPower={prediction.recommendedPower}
+            lastShotPower={lastShotPower}
+            canReachTarget={prediction.canReachTarget}
+            hasTargetBall={Boolean(prediction.hitBallId)}
             disabled={!canShoot}
             onPowerChange={(p) => {
               setCuePullPower(p);

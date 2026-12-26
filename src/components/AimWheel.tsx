@@ -1,4 +1,4 @@
-import React, { useRef } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { ChevronLeft, ChevronRight } from 'lucide-react';
 
 interface AimWheelProps {
@@ -9,21 +9,79 @@ interface AimWheelProps {
 
 export const AimWheel: React.FC<AimWheelProps> = ({ aimAngle, onNudge, disabled = false }) => {
   const lastX = useRef<number | null>(null);
-  const wheelDeg = ((aimAngle * 180) / Math.PI) % 360;
+  const holdTimerRef = useRef<number | null>(null);
+  const holdIntervalRef = useRef<number | null>(null);
+  const [fineMode, setFineMode] = useState(true); // Default to ultra-fine Micro precision!
+
+  // Normalize display angle nicely in [-180°, +180°]
+  let deg = ((aimAngle * 180) / Math.PI) % 360;
+  if (deg > 180) deg -= 360;
+  if (deg < -180) deg += 360;
+
+  // Fine mode: 0.00018 rad/px (~0.010°/px!) — effortless long-pot precision!
+  // Std mode:  0.00095 rad/px (~0.054°/px) — quick medium adjustments
+  const dragSens = fineMode ? 0.00018 : 0.00095;
+  const tapStep = fineMode ? 0.00035 : 0.0020; // 0.02° vs 0.11°
+
+  const stopHold = () => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
+    }
+    if (holdIntervalRef.current !== null) {
+      window.clearInterval(holdIntervalRef.current);
+      holdIntervalRef.current = null;
+    }
+  };
+
+  useEffect(() => stopHold, []);
+
+  const startHold = (dir: -1 | 1) => {
+    if (disabled) return;
+    onNudge(dir * tapStep);
+    stopHold();
+    holdTimerRef.current = window.setTimeout(() => {
+      let ticks = 0;
+      holdIntervalRef.current = window.setInterval(() => {
+        ticks++;
+        // Smooth gentle ramp while holding button down
+        const accel = ticks > 20 ? 2.4 : ticks > 8 ? 1.5 : 1.0;
+        onNudge(dir * tapStep * accel);
+      }, 42);
+    }, 220);
+  };
 
   return (
-    <div className="bg-[#0e1712]/88 backdrop-blur-md border border-[#d4af37]/30 rounded-2xl px-2.5 py-2 shadow-2xl flex items-center gap-2">
+    <div className="bg-[#0e1712]/90 backdrop-blur-md border border-[#d4af37]/35 rounded-2xl px-2.5 py-2 shadow-2xl flex items-center gap-2 select-none">
+      {/* Precision Gear Toggle */}
+      <button
+        type="button"
+        onClick={() => setFineMode((v) => !v)}
+        disabled={disabled}
+        className={`h-8 px-2 rounded-lg text-[9px] font-bold uppercase tracking-[0.12em] border transition cursor-pointer disabled:opacity-40 ${
+          fineMode
+            ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
+            : 'bg-[#d4af37]/20 border-[#d4af37]/50 text-[#fff0bf]'
+        }`}
+        title={fineMode ? 'Ultra-fine micro aim (0.01°/px). Click for Standard.' : 'Standard aim (0.05°/px). Click for Ultra-Fine.'}
+      >
+        {fineMode ? 'Micro' : 'Std'}
+      </button>
+
       <button
         type="button"
         disabled={disabled}
-        onClick={() => onNudge(-0.0025)}
-        className="w-7 h-7 rounded-lg bg-white/5 hover:bg-white/15 border border-white/10 flex items-center justify-center text-[#d4af37] disabled:opacity-40 cursor-pointer"
-        title="Fine aim left (0.14°)"
+        onPointerDown={() => startHold(-1)}
+        onPointerUp={stopHold}
+        onPointerLeave={stopHold}
+        onPointerCancel={stopHold}
+        className="w-8 h-8 rounded-lg bg-white/5 hover:bg-white/15 active:bg-[#d4af37]/25 border border-white/10 flex items-center justify-center text-[#d4af37] disabled:opacity-40 cursor-pointer touch-none"
+        title={`Nudge left (${fineMode ? '0.02°' : '0.11°'} — hold to sweep)`}
       >
         <ChevronLeft className="w-4 h-4" />
       </button>
 
-      {/* Drag horizontal knurled brass wheel for ultra-fine micro aiming */}
+      {/* Knurled Brass Vernier Wheel */}
       <div
         onPointerDown={(e) => {
           if (disabled) return;
@@ -34,7 +92,7 @@ export const AimWheel: React.FC<AimWheelProps> = ({ aimAngle, onNudge, disabled 
           if (lastX.current === null || disabled) return;
           const dx = e.clientX - lastX.current;
           lastX.current = e.clientX;
-          onNudge(dx * 0.0014);
+          onNudge(dx * dragSens);
         }}
         onPointerUp={() => {
           lastX.current = null;
@@ -42,33 +100,36 @@ export const AimWheel: React.FC<AimWheelProps> = ({ aimAngle, onNudge, disabled 
         onPointerCancel={() => {
           lastX.current = null;
         }}
-        className={`relative h-8 w-36 sm:w-44 rounded-lg overflow-hidden border border-[#d4af37]/45 bg-gradient-to-b from-[#2b210d] via-[#4a3915] to-[#1f1708] cursor-ew-resize touch-none flex items-center justify-center ${
+        className={`relative h-8 w-36 sm:w-48 rounded-lg overflow-hidden border border-[#d4af37]/50 bg-gradient-to-b from-[#2b210d] via-[#4a3915] to-[#1f1708] cursor-ew-resize touch-none flex items-center justify-center ${
           disabled ? 'opacity-45' : ''
         }`}
-        title="Drag left or right for precision micro aiming"
+        title="Drag left/right for ultra-smooth micro aiming"
       >
-        {/* Knurled tick marks scrolling with aim angle */}
+        {/* Knurled vernier ticks scrolling smoothly with angle */}
         <div
-          className="absolute inset-0 opacity-65"
+          className="absolute inset-0 opacity-70"
           style={{
             backgroundImage:
-              'repeating-linear-gradient(90deg, rgba(255,235,165,0.65) 0px, rgba(255,235,165,0.65) 1.5px, transparent 1.5px, transparent 8px)',
-            backgroundPositionX: `${-wheelDeg * 3.5}px`,
+              'repeating-linear-gradient(90deg, rgba(255,235,165,0.68) 0px, rgba(255,235,165,0.68) 1.5px, transparent 1.5px, transparent 7px)',
+            backgroundPositionX: `${-deg * (fineMode ? 24 : 7)}px`,
           }}
         />
-        <span className="relative z-10 text-[9px] font-semibold uppercase tracking-[0.18em] text-[#fff2c2] drop-shadow">
-          Fine Aim Wheel
+        <span className="relative z-10 text-[9px] font-semibold uppercase tracking-[0.14em] text-[#fff4d1] drop-shadow tabular-nums bg-black/35 px-2 py-0.5 rounded">
+          {fineMode ? 'Fine Aim' : 'Aim Wheel'} · {deg.toFixed(1)}°
         </span>
-        {/* Center brass needle */}
+        {/* Center red vernier needle */}
         <div className="absolute top-0 bottom-0 left-1/2 w-[2px] -translate-x-1/2 bg-red-400/90 pointer-events-none" />
       </div>
 
       <button
         type="button"
         disabled={disabled}
-        onClick={() => onNudge(0.0025)}
-        className="w-7 h-7 rounded-lg bg-white/5 hover:bg-white/15 border border-white/10 flex items-center justify-center text-[#d4af37] disabled:opacity-40 cursor-pointer"
-        title="Fine aim right (0.14°)"
+        onPointerDown={() => startHold(1)}
+        onPointerUp={stopHold}
+        onPointerLeave={stopHold}
+        onPointerCancel={stopHold}
+        className="w-8 h-8 rounded-lg bg-white/5 hover:bg-white/15 active:bg-[#d4af37]/25 border border-white/10 flex items-center justify-center text-[#d4af37] disabled:opacity-40 cursor-pointer touch-none"
+        title={`Nudge right (${fineMode ? '0.02°' : '0.11°'} — hold to sweep)`}
       >
         <ChevronRight className="w-4 h-4" />
       </button>

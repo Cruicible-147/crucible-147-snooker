@@ -954,6 +954,22 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     ghostDot.visible = false;
     scene.add(ghostDot);
 
+    // Amber stop ring shown when pulling cue too gently to reach the object ball
+    const cueStopRing = new THREE.Mesh(
+      new THREE.RingGeometry(BALL_RADIUS * 0.7, BALL_RADIUS * 1.15, 28),
+      new THREE.MeshBasicMaterial({
+        color: '#fbbf24',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.9,
+        depthWrite: false,
+      })
+    );
+    cueStopRing.rotation.x = -Math.PI / 2;
+    cueStopRing.renderOrder = 5;
+    cueStopRing.visible = false;
+    scene.add(cueStopRing);
+
     // Camera smoothing state
     const camPos = new THREE.Vector3(-2.95, 1.05, 0.15);
     const camLook = new THREE.Vector3(0.0, 0.02, 0);
@@ -1008,7 +1024,15 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       if (interactionMode === 'AIM') {
         const dx = e.clientX - lastPointerX;
         lastPointerX = e.clientX;
-        const sens = propsRef.current.cameraMode === 'OVERHEAD' ? 0.0055 : 0.0042;
+        const absDx = Math.abs(dx);
+        // Smooth velocity-adaptive aiming curve:
+        // - Tiny slow drag (<= 2px): ultra-fine ~0.00048 rad/px (0.027°/px) to sink long pots!
+        // - Medium drag (~6px): smooth ~0.0014 rad/px
+        // - Fast swipe (>= 18px): ramps smoothly up to ~0.0036 rad/px to turn around quickly
+        const t = Math.min(1, Math.max(0, (absDx - 1.5) / 16));
+        const baseMin = propsRef.current.cameraMode === 'OVERHEAD' ? 0.00065 : 0.00048;
+        const baseMax = propsRef.current.cameraMode === 'OVERHEAD' ? 0.0042 : 0.0034;
+        const sens = baseMin + (baseMax - baseMin) * (t * t);
         propsRef.current.onAimDrag(dx * sens);
       }
     };
@@ -1108,21 +1132,34 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         postCueStub.visible = false;
         ghostRing.visible = false;
         ghostDot.visible = false;
+        cueStopRing.visible = false;
       } else {
         const isElevated = sIn.elevationDeg > 4;
+        const isShort = livePull > 0.05 && !pred.canReachTarget;
         const beamColor = !pred.isLegalFirstHit
           ? '#ef4444'
+          : isShort
+          ? '#fbbf24'
           : isElevated
           ? '#7dd3fc'
           : '#f8fafc';
         (cueBeam.material as THREE.MeshBasicMaterial).color.set(beamColor);
+        (cueBeam.material as THREE.MeshBasicMaterial).opacity = isShort ? 0.24 : 0.34;
         (cueSpine.material as THREE.MeshBasicMaterial).color.set(
-          !pred.isLegalFirstHit ? '#fca5a5' : isElevated ? '#e0f2fe' : '#ffffff'
+          !pred.isLegalFirstHit ? '#fca5a5' : isShort ? '#fde68a' : isElevated ? '#e0f2fe' : '#ffffff'
         );
+        (cueSpine.material as THREE.MeshBasicMaterial).opacity = isShort ? 0.48 : 0.74;
 
         // Soft ball-width tapered lane matching Snooker Stars screenshot!
         updateRibbon(cueBeam, pred.cuePath, BALL_RADIUS * 0.92, BALL_RADIUS * 0.56, 0.0042);
         updateRibbon(cueSpine, pred.cuePath, 0.0036, 0.0028, 0.0048);
+
+        if (isShort && pred.cueStopPoint) {
+          cueStopRing.visible = true;
+          cueStopRing.position.set(pred.cueStopPoint.x, 0.0056, pred.cueStopPoint.z);
+        } else {
+          cueStopRing.visible = false;
+        }
 
         if (pred.impactPoint) {
           ghostRing.visible = true;
@@ -1130,20 +1167,23 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
           ghostRing.position.set(pred.impactPoint.x, 0.0052, pred.impactPoint.z);
           ghostDot.position.set(pred.impactPoint.x, 0.0054, pred.impactPoint.z);
           (ghostRing.material as THREE.MeshBasicMaterial).color.set(
-            pred.isLegalFirstHit ? '#ffffff' : '#f87171'
+            !pred.isLegalFirstHit ? '#f87171' : isShort ? '#fbbf24' : '#ffffff'
           );
+          (ghostRing.material as THREE.MeshBasicMaterial).opacity = isShort ? 0.48 : 0.92;
           (ghostDot.material as THREE.MeshBasicMaterial).color.set(
-            pred.isLegalFirstHit ? '#ffffff' : '#ef4444'
+            !pred.isLegalFirstHit ? '#ef4444' : isShort ? '#fbbf24' : '#ffffff'
           );
         } else {
           ghostRing.visible = false;
           ghostDot.visible = false;
         }
 
-        // Short crisp object-ball departure stub (does not touch pocket!)
+        // Short crisp object-ball departure stub (does not touch pocket or bounce off rail!)
         updateRibbon(objectStub, pred.objectPath, 0.0058, 0.0024, 0.0048);
-        // Short subtle white-ball departure stub
+        (objectStub.material as THREE.MeshBasicMaterial).opacity = isShort ? 0.25 : 0.85;
+        // Short subtle white-ball departure stub (does not bounce off rail!)
         updateRibbon(postCueStub, pred.postCuePath, 0.0044, 0.0018, 0.0046);
+        (postCueStub.material as THREE.MeshBasicMaterial).opacity = isShort ? 0.2 : 0.65;
       }
 
       // --- CAMERA FRAMING (Matches Snooker Stars live TV sight-line + visible cue stick!) ---
@@ -1175,8 +1215,9 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         desiredLook.set(0.25, 0, 0);
       }
 
-      camPos.lerp(desiredPos, 0.09);
-      camLook.lerp(desiredLook, 0.12);
+      // Snappier, less floaty camera follow while keeping smooth motion
+      camPos.lerp(desiredPos, 0.14);
+      camLook.lerp(desiredLook, 0.18);
       camera.position.copy(camPos);
       camera.lookAt(camLook);
 

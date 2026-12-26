@@ -171,16 +171,17 @@ export const BALL_LABELS: Record<BallColorName, string> = {
   black: 'Black',
 };
 
-// Physics tuning (sub-stepped at 240Hz)
-export const PHYSICS_DT = 1 / 240;
+// Physics tuning (sub-stepped at 480Hz for zero tunneling even at 8.8 m/s breaks!)
+export const PHYSICS_DT = 1 / 480;
 export const GRAVITY = 9.81;
-export const MAX_SHOT_SPEED = 5.4; // m/s (strong break speed)
-export const MIN_SHOT_SPEED = 0.24;
+export const MAX_SHOT_SPEED = 8.8; // m/s (full pro tournament break & deep screw power!)
+export const MIN_SHOT_SPEED = 0.28;
+export const POWER_CURVE_EXP = 1.48; // smooth fine control at low/medium pull + explosive top end
 export const MU_SLIDE = 0.19;      // Strachan No.10 cloth sliding friction
 export const MU_ROLL = 0.0135;     // heated tournament cloth rolling deceleration
 export const MU_SPIN_DECAY = 1.25; // vertical-axis side spin decay
 export const BALL_RESTITUTION = 0.95;
-export const CUSHION_RESTITUTION = 0.82; // crisp lively snooker rail rebound
+export const CUSHION_RESTITUTION = 0.84; // crisp lively snooker rail rebound
 export const BALL_FRICTION_THROW = 0.045;
 export const SIDE_SPIN_CUSHION_FACTOR = 0.30;
 export const MASSE_CURVE_GAIN = 0.42;

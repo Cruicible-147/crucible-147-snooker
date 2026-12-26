@@ -108,4 +108,9 @@ export interface ShotPrediction {
   objectPath: TrajectoryPoint[];
   postCuePath: TrajectoryPoint[];
   isLegalFirstHit: boolean;
+  hitCushionBeforeBall: boolean;
+  cueStopPoint: TrajectoryPoint | null;   // where cue ball stops if live power falls short
+  canReachTarget: boolean;                // whether current power reaches hitBall (or guide end)
+  minPowerToReach: number | null;         // 0..1 minimum pull just to touch the object ball
+  recommendedPower: number | null;        // 0..1 ideal medium potting speed for this shot
 }
