@@ -20,9 +20,9 @@ export const AimWheel: React.FC<AimWheelProps> = ({ aimAngle, onNudge, disabled 
   if (deg < -180) deg += 360;
 
   // Fine mode: 0.00014 rad/px (~0.008°/px!) — silky long-pot precision!
-  // Std mode:  0.00080 rad/px (~0.046°/px) — smooth medium adjustments
-  const dragSens = fineMode ? 0.00014 : 0.00080;
-  const tapStep = fineMode ? 0.00030 : 0.0018; // 0.017° vs 0.10°
+  // Std mode:  0.00060 rad/px (~0.034°/px) — smooth medium adjustments
+  const dragSens = fineMode ? 0.00014 : 0.00060;
+  const tapStep = fineMode ? 0.00022 : 0.00087; // 0.013° vs 0.050°
 
   const stopHold = () => {
     if (holdTimerRef.current !== null) {
@@ -64,7 +64,7 @@ export const AimWheel: React.FC<AimWheelProps> = ({ aimAngle, onNudge, disabled 
             ? 'bg-emerald-500/20 border-emerald-400/50 text-emerald-200'
             : 'bg-[#d4af37]/20 border-[#d4af37]/50 text-[#fff0bf]'
         }`}
-        title={fineMode ? 'Ultra-fine micro aim (0.01°/px). Click for Standard.' : 'Standard aim (0.05°/px). Click for Ultra-Fine.'}
+        title={fineMode ? 'Ultra-fine micro aim (0.008°/px). Click for Standard.' : 'Standard aim (0.034°/px). Click for Ultra-Fine.'}
       >
         {fineMode ? 'Micro' : 'Std'}
       </button>
@@ -77,7 +77,7 @@ export const AimWheel: React.FC<AimWheelProps> = ({ aimAngle, onNudge, disabled 
         onPointerLeave={stopHold}
         onPointerCancel={stopHold}
         className="w-8 h-8 rounded-lg bg-white/5 hover:bg-white/15 active:bg-[#d4af37]/25 border border-white/10 flex items-center justify-center text-[#d4af37] disabled:opacity-40 cursor-pointer touch-none"
-        title={`Nudge left (${fineMode ? '0.02°' : '0.11°'} — hold to sweep)`}
+        title={`Nudge left (${fineMode ? '0.013°' : '0.050°'} — hold to sweep)`}
       >
         <ChevronLeft className="w-4 h-4" />
       </button>
@@ -120,7 +120,7 @@ export const AimWheel: React.FC<AimWheelProps> = ({ aimAngle, onNudge, disabled 
           }}
         />
         <span className="relative z-10 text-[9px] font-semibold uppercase tracking-[0.14em] text-[#fff4d1] drop-shadow tabular-nums bg-black/35 px-2 py-0.5 rounded">
-          {fineMode ? 'Fine Aim' : 'Aim Wheel'} · {deg.toFixed(1)}°
+          {fineMode ? 'Fine Aim' : 'Aim Wheel'} · {deg.toFixed(2)}°
         </span>
         {/* Center red vernier needle */}
         <div className="absolute top-0 bottom-0 left-1/2 w-[2px] -translate-x-1/2 bg-red-400/90 pointer-events-none" />
@@ -134,7 +134,7 @@ export const AimWheel: React.FC<AimWheelProps> = ({ aimAngle, onNudge, disabled 
         onPointerLeave={stopHold}
         onPointerCancel={stopHold}
         className="w-8 h-8 rounded-lg bg-white/5 hover:bg-white/15 active:bg-[#d4af37]/25 border border-white/10 flex items-center justify-center text-[#d4af37] disabled:opacity-40 cursor-pointer touch-none"
-        title={`Nudge right (${fineMode ? '0.02°' : '0.11°'} — hold to sweep)`}
+        title={`Nudge right (${fineMode ? '0.013°' : '0.050°'} — hold to sweep)`}
       >
         <ChevronRight className="w-4 h-4" />
       </button>

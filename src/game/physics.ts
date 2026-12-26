@@ -319,6 +319,19 @@ function resolveCushionCollisions(
   }
 }
 
+// Reusable zero-GC buffers for swept continuous ball-to-ball Time-Of-Impact (TOI)
+let toiPrevX = new Float64Array(32);
+let toiPrevZ = new Float64Array(32);
+let toiCushionHit = new Uint8Array(32);
+let toiMoved = new Uint8Array(32);
+
+interface CollisionCandidate {
+  i: number;
+  j: number;
+  tHit: number;
+  hasToi: boolean;
+}
+
 export function stepPhysics(
   balls: BallState[],
   dt: number,
@@ -326,11 +339,23 @@ export function stepPhysics(
   callbacks?: PhysicsCallbacks
 ): boolean {
   let anyMoving = false;
+  const n = balls.length;
+  if (n > toiPrevX.length) {
+    toiPrevX = new Float64Array(n + 8);
+    toiPrevZ = new Float64Array(n + 8);
+    toiCushionHit = new Uint8Array(n + 8);
+    toiMoved = new Uint8Array(n + 8);
+  }
   const minDist = BALL_DIAMETER;
   const minDistSq = minDist * minDist;
 
   // 1. Integrate motion, spin, cloth friction & massé curve
-  for (const b of balls) {
+  for (let i = 0; i < n; i++) {
+    const b = balls[i];
+    toiPrevX[i] = b.x;
+    toiPrevZ[i] = b.z;
+    toiCushionHit[i] = 0;
+    toiMoved[i] = 0;
     if (b.potted) continue;
 
     // Vertical gravity (for slight jump/hop shots)
@@ -407,7 +432,8 @@ export function stepPhysics(
   }
 
   // 2. Pocket capture checks (clean pocket mouth & rear funnel)
-  for (const b of balls) {
+  for (let i = 0; i < n; i++) {
+    const b = balls[i];
     if (b.potted) continue;
     let pocketed = false;
     for (const p of POCKETS) {
@@ -437,14 +463,23 @@ export function stepPhysics(
     if (pocketed) continue;
 
     // 3. Exact straight rail + pocket jaw knuckle collisions
+    const preVx = b.vx;
+    const preVz = b.vz;
+    const preX = b.x;
+    const preZ = b.z;
     resolveCushionCollisions(b, summary, callbacks);
+    if (b.vx !== preVx || b.vz !== preVz || b.x !== preX || b.z !== preZ) {
+      toiCushionHit[i] = 1;
+    }
   }
 
-  // 4. Ball-to-ball elastic collisions with friction throw & spin transfer
-  for (let i = 0; i < balls.length; i++) {
+  // 4. Ball-to-ball elastic collisions with exact swept Time-Of-Impact (TOI),
+  //    friction throw & spin transfer. Eliminates substep-phase & power-dependent cut-angle error!
+  const candidates: CollisionCandidate[] = [];
+  for (let i = 0; i < n; i++) {
     const a = balls[i];
     if (a.potted) continue;
-    for (let j = i + 1; j < balls.length; j++) {
+    for (let j = i + 1; j < n; j++) {
       const b = balls[j];
       if (b.potted) continue;
       if (Math.abs(a.y - b.y) > BALL_DIAMETER * 0.9) continue;
@@ -454,49 +489,141 @@ export function stepPhysics(
       const distSq = dx * dx + dz * dz;
       if (distSq >= minDistSq || distSq < 1e-12) continue;
 
-      const dist = Math.sqrt(distSq);
-      const nx = dx / dist;
-      const nz = dz / dist;
+      let tHit = 1;
+      let hasToi = false;
+      if (!toiCushionHit[i] && !toiCushionHit[j]) {
+        const p0x = toiPrevX[i] - toiPrevX[j];
+        const p0z = toiPrevZ[i] - toiPrevZ[j];
+        const dpx = (a.x - toiPrevX[i]) - (b.x - toiPrevX[j]);
+        const dpz = (a.z - toiPrevZ[i]) - (b.z - toiPrevZ[j]);
+        const A = dpx * dpx + dpz * dpz;
+        const B = 2 * (p0x * dpx + p0z * dpz);
+        const C = p0x * p0x + p0z * p0z - minDistSq;
+        if (A > 1e-12 && B < 0 && C >= 0) {
+          const disc = B * B - 4 * A * C;
+          if (disc >= 0) {
+            const root = (-B - Math.sqrt(disc)) / (2 * A);
+            if (root >= 0 && root <= 1) {
+              tHit = root;
+              hasToi = true;
+            }
+          }
+        }
+      }
+      candidates.push({ i, j, tHit, hasToi });
+    }
+  }
 
-      // Separate overlap symmetrically
+  if (candidates.length > 1) {
+    candidates.sort((c1, c2) => c1.tHit - c2.tHit);
+  }
+
+  for (let cIdx = 0; cIdx < candidates.length; cIdx++) {
+    const { i, j, tHit, hasToi } = candidates[cIdx];
+    const a = balls[i];
+    const b = balls[j];
+    if (a.potted || b.potted) continue;
+
+    const useToi = hasToi && !toiMoved[i] && !toiMoved[j];
+    let nx: number;
+    let nz: number;
+    let remainingDt = 0;
+
+    if (useToi) {
+      const adx = a.x - toiPrevX[i];
+      const adz = a.z - toiPrevZ[i];
+      const bdx = b.x - toiPrevX[j];
+      const bdz = b.z - toiPrevZ[j];
+      a.x = toiPrevX[i] + adx * tHit;
+      a.z = toiPrevZ[i] + adz * tHit;
+      b.x = toiPrevX[j] + bdx * tHit;
+      b.z = toiPrevZ[j] + bdz * tHit;
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const dist = Math.hypot(dx, dz) || minDist;
+      nx = dx / dist;
+      nz = dz / dist;
+      remainingDt = (1 - tHit) * dt;
+    } else {
+      const dx = b.x - a.x;
+      const dz = b.z - a.z;
+      const distSq = dx * dx + dz * dz;
+      if (distSq >= minDistSq || distSq < 1e-12) continue;
+      const dist = Math.sqrt(distSq);
+      nx = dx / dist;
+      nz = dz / dist;
+      // Separate overlap symmetrically for dense multi-ball pack contacts
       const overlap = (minDist - dist) * 0.5;
       a.x -= nx * overlap;
       a.z -= nz * overlap;
       b.x += nx * overlap;
       b.z += nz * overlap;
+    }
 
-      const rvx = a.vx - b.vx;
-      const rvz = a.vz - b.vz;
-      const velAlongNormal = rvx * nx + rvz * nz;
-      if (velAlongNormal <= 0) continue;
-
-      if (summary && summary.firstHitColor === null) {
-        if (a.color === 'cue') summary.firstHitColor = b.color;
-        else if (b.color === 'cue') summary.firstHitColor = a.color;
+    const rvx = a.vx - b.vx;
+    const rvz = a.vz - b.vz;
+    const velAlongNormal = rvx * nx + rvz * nz;
+    if (velAlongNormal <= 0) {
+      if (useToi) {
+        // Restore end-of-step positions if separating
+        a.x += a.vx * remainingDt;
+        a.z += a.vz * remainingDt;
+        b.x += b.vx * remainingDt;
+        b.z += b.vz * remainingDt;
       }
+      continue;
+    }
 
-      const impulse = (1 + BALL_RESTITUTION) * velAlongNormal * 0.5;
-      a.vx -= impulse * nx;
-      a.vz -= impulse * nz;
-      b.vx += impulse * nx;
-      b.vz += impulse * nz;
+    if (summary && summary.firstHitColor === null) {
+      if (a.color === 'cue') summary.firstHitColor = b.color;
+      else if (b.color === 'cue') summary.firstHitColor = a.color;
+    }
 
-      // Tangent throw from relative velocity & side spin
-      const tx = -nz;
-      const tz = nx;
-      const velAlongTangent = rvx * tx + rvz * tz;
-      const throwImpulse = velAlongTangent * BALL_FRICTION_THROW + (a.wy - b.wy) * BALL_RADIUS * 0.014;
-      a.vx -= throwImpulse * tx;
-      a.vz -= throwImpulse * tz;
-      b.vx += throwImpulse * tx;
-      b.vz += throwImpulse * tz;
+    const impulse = (1 + BALL_RESTITUTION) * velAlongNormal * 0.5;
+    a.vx -= impulse * nx;
+    a.vz -= impulse * nz;
+    b.vx += impulse * nx;
+    b.vz += impulse * nz;
 
-      // Subtle opposite side-spin gear transfer
-      const transfer = (a.wy - b.wy) * 0.08;
-      a.wy -= transfer;
-      b.wy += transfer;
+    // Tangent throw from relative velocity & side spin
+    const tx = -nz;
+    const tz = nx;
+    const velAlongTangent = rvx * tx + rvz * tz;
+    const throwImpulse = velAlongTangent * BALL_FRICTION_THROW + (a.wy - b.wy) * BALL_RADIUS * 0.014;
+    a.vx -= throwImpulse * tx;
+    a.vz -= throwImpulse * tz;
+    b.vx += throwImpulse * tx;
+    b.vz += throwImpulse * tz;
 
-      callbacks?.onBallCollision?.(velAlongNormal, a, b);
+    // Subtle opposite side-spin gear transfer
+    const transfer = (a.wy - b.wy) * 0.08;
+    a.wy -= transfer;
+    b.wy += transfer;
+
+    // Notify at the exact contact positions (before advancing remainingDt!)
+    callbacks?.onBallCollision?.(velAlongNormal, a, b);
+
+    if (useToi) {
+      // Advance both balls through the exact remaining fraction of the substep
+      a.x += a.vx * remainingDt;
+      a.z += a.vz * remainingDt;
+      b.x += b.vx * remainingDt;
+      b.z += b.vz * remainingDt;
+      // Nudge hair separation if float rounding left a microscopic overlap
+      const postDx = b.x - a.x;
+      const postDz = b.z - a.z;
+      const postDist = Math.hypot(postDx, postDz);
+      if (postDist < minDist && postDist > 1e-12) {
+        const sep = (minDist - postDist) * 0.5 + 1e-7;
+        const pnx = postDx / postDist;
+        const pnz = postDz / postDist;
+        a.x -= pnx * sep;
+        a.z -= pnz * sep;
+        b.x += pnx * sep;
+        b.z += pnz * sep;
+      }
+      toiMoved[i] = 1;
+      toiMoved[j] = 1;
     }
   }
 
