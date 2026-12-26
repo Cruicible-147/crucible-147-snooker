@@ -1,0 +1,1105 @@
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import {
+  Camera,
+  Check,
+  Copy,
+  Link2,
+  Move,
+  RotateCw,
+  ShieldAlert,
+  SlidersHorizontal,
+  Trophy,
+  Undo2,
+  Users,
+  Volume2,
+  VolumeX,
+  Bot,
+  Sparkles,
+  Crosshair,
+  Play,
+  Home,
+  Wifi,
+  WifiOff,
+  X,
+} from 'lucide-react';
+import { AimWheel } from './components/AimWheel';
+import { SpinElevationPad } from './components/SpinElevationPad';
+import { SnookerScene } from './game/SnookerScene';
+import { chooseBotShot } from './game/ai';
+import { snookerAudio } from './game/audio';
+import { BALL_HEX, BALL_RADIUS, PHYSICS_DT, TABLE_HALF_LEN, TABLE_HALF_WID } from './game/constants';
+import {
+  buildInviteUrl,
+  readRoomCodeFromUrl,
+  SnookerMultiplayer,
+  type NetMessage,
+  type NetRole,
+  type NetStatus,
+} from './game/multiplayer';
+import { applyCueStrike, clampToD, hasOverlap, predictShot, stepPhysics } from './game/physics';
+import {
+  createNewFrame,
+  getBallOnLabel,
+  getLegalTargetColors,
+  getPointsRemaining,
+  isColorLegal,
+  resolveShot,
+} from './game/rules';
+import type {
+  BallState,
+  BotDifficulty,
+  CameraMode,
+  FrameState,
+  GameMode,
+  HistorySnapshot,
+  ShotInput,
+  ShotSummary,
+} from './game/types';
+
+const DEFAULT_SHOT: ShotInput = {
+  aimAngle: 0,
+  power: 0.56,
+  spinX: 0,
+  spinY: 0,
+  elevationDeg: 0,
+};
+
+export function App() {
+  const [frame, setFrame] = useState<FrameState>(() => ({
+    ...createNewFrame('BOT', 'CLUB'),
+    phase: 'MENU',
+  }));
+  const [shotInput, setShotInput] = useState<ShotInput>(DEFAULT_SHOT);
+  const [cameraMode, setCameraMode] = useState<CameraMode>('PLAYER');
+  const [muted, setMuted] = useState(false);
+  const [showSpinPad, setShowSpinPad] = useState(true);
+  const [freePlacement, setFreePlacement] = useState(false);
+  const [history, setHistory] = useState<HistorySnapshot[]>([]);
+  const [showOnlineModal, setShowOnlineModal] = useState(false);
+  const [selectedBotDiff, setSelectedBotDiff] = useState<BotDifficulty>('CLUB');
+
+  // Online 1v1 (free WebRTC peer-to-peer room links)
+  const [playerName, setPlayerName] = useState('Player');
+  const [joinCode, setJoinCode] = useState('');
+  const [roomCode, setRoomCode] = useState<string | null>(null);
+  const [netRole, setNetRole] = useState<NetRole>(null);
+  const [netStatus, setNetStatus] = useState<NetStatus>('DISCONNECTED');
+  const [netDetail, setNetDetail] = useState('');
+  const [copiedKey, setCopiedKey] = useState<'CODE' | 'LINK' | null>(null);
+
+  const mpRef = useRef<SnookerMultiplayer | null>(null);
+  const frameRef = useRef<FrameState>(frame);
+  frameRef.current = frame;
+
+  // High-frequency physics state lives in refs for silky 60fps animation
+  const ballsRef = useRef<BallState[]>(frame.balls.map((b) => ({ ...b })));
+  const simActiveRef = useRef(false);
+  const simSummaryRef = useRef<ShotSummary>({
+    firstHitColor: null,
+    potted: [],
+    cuePotted: false,
+    anyRailAfterContact: false,
+    shotHadSpin: false,
+    shotWasElevated: false,
+  });
+  const cueStrikeAnimRef = useRef({ active: false, startTime: 0, power: 0.5 });
+
+  // Sync ballsRef whenever React frame resets or restores history
+  useEffect(() => {
+    if (!simActiveRef.current) {
+      ballsRef.current = frame.balls.map((b) => ({ ...b }));
+    }
+  }, [frame]);
+
+  // Toggle audio mute
+  const handleToggleMute = () => {
+    const next = !muted;
+    setMuted(next);
+    snookerAudio.muted = next;
+  };
+
+  // Internal shot executor (used by local player, bot, and incoming WebRTC opponent shot)
+  const executeShotInternal = useCallback((input: ShotInput, sourceFrame: FrameState) => {
+    const cue = ballsRef.current.find((b) => b.color === 'cue');
+    if (!cue || cue.potted || simActiveRef.current) return;
+
+    snookerAudio.unlock();
+    snookerAudio.playCueStrike(input.power);
+
+    // Save undo snapshot for Practice mode
+    if (sourceFrame.mode === 'PRACTICE') {
+      setHistory((prev) => [
+        ...prev.slice(-19),
+        {
+          frame: { ...sourceFrame, balls: ballsRef.current.map((b) => ({ ...b })) },
+          shotInput: { ...input },
+        },
+      ]);
+    }
+
+    cueStrikeAnimRef.current = { active: true, startTime: performance.now(), power: input.power };
+    simSummaryRef.current = {
+      firstHitColor: null,
+      potted: [],
+      cuePotted: false,
+      anyRailAfterContact: false,
+      shotHadSpin: Math.abs(input.spinX) > 0.05 || Math.abs(input.spinY) > 0.05,
+      shotWasElevated: input.elevationDeg > 2,
+    };
+
+    applyCueStrike(cue, input);
+    simActiveRef.current = true;
+    setFreePlacement(false);
+    setFrame((prev) => ({
+      ...prev,
+      balls: ballsRef.current.map((b) => ({ ...b })),
+      phase: 'SIMULATING',
+    }));
+  }, []);
+
+  // Local player fires a shot (and broadcasts over WebRTC if Online 1v1)
+  const executeShot = useCallback(
+    (input: ShotInput, sourceFrame: FrameState) => {
+      if (sourceFrame.mode === 'ONLINE_1V1') {
+        const localIdx: 0 | 1 = netRole === 'HOST' ? 0 : 1;
+        if (sourceFrame.currentPlayer !== localIdx) return;
+        mpRef.current?.send({ type: 'SHOT', input, byPlayer: localIdx });
+      }
+      executeShotInternal(input, sourceFrame);
+    },
+    [executeShotInternal, netRole]
+  );
+
+  // Cue ball placement helper
+  const placeCueBallInternal = useCallback((x: number, z: number, allowFree: boolean) => {
+    setFrame((prev) => {
+      const nextBalls = prev.balls.map((b) => ({ ...b }));
+      const cue = nextBalls.find((b) => b.color === 'cue');
+      if (!cue) return prev;
+      let target = { x, z };
+      if (!allowFree && prev.phase === 'BALL_IN_HAND') {
+        target = clampToD(x, z);
+      } else {
+        target.x = Math.max(-TABLE_HALF_LEN + BALL_RADIUS + 0.01, Math.min(TABLE_HALF_LEN - BALL_RADIUS - 0.01, x));
+        target.z = Math.max(-TABLE_HALF_WID + BALL_RADIUS + 0.01, Math.min(TABLE_HALF_WID - BALL_RADIUS - 0.01, z));
+      }
+      if (hasOverlap(nextBalls, target.x, target.z, cue.id)) return prev;
+      cue.x = target.x;
+      cue.z = target.z;
+      cue.y = 0;
+      cue.vx = 0;
+      cue.vy = 0;
+      cue.vz = 0;
+      ballsRef.current = nextBalls.map((b) => ({ ...b }));
+      return {
+        ...prev,
+        balls: nextBalls,
+        phase: 'AIMING',
+        bannerMessage: prev.mode === 'PRACTICE' ? 'Ball placed — ready to shoot' : 'Aim & take your shot',
+      };
+    });
+  }, []);
+
+  // Foul action helper
+  const applyFoulActionInternal = useCallback((action: 'PLAY' | 'FREE_BALL' | 'REPLAY') => {
+    setFrame((prev) => {
+      if (action === 'PLAY') {
+        return {
+          ...prev,
+          phase: 'AIMING',
+          freeBallActive: false,
+          bannerMessage: `${prev.playerNames[prev.currentPlayer]} plays from here`,
+        };
+      }
+      if (action === 'FREE_BALL') {
+        return {
+          ...prev,
+          phase: 'AIMING',
+          freeBallActive: true,
+          bannerMessage: 'FREE BALL awarded — you may nominate any colour!',
+        };
+      }
+      const nextPlayer: 0 | 1 = prev.currentPlayer === 0 ? 1 : 0;
+      return {
+        ...prev,
+        currentPlayer: nextPlayer,
+        phase: prev.mode === 'BOT' && nextPlayer === 1 ? 'BOT_THINKING' : 'AIMING',
+        bannerMessage: 'Put opponent back in to play again!',
+      };
+    });
+  }, []);
+
+  // Setup PeerJS callbacks
+  const handleNetMessage = useCallback(
+    (msg: NetMessage) => {
+      const curr = frameRef.current;
+      if (msg.type === 'JOIN' && mpRef.current?.role === 'HOST') {
+        const fresh = createNewFrame('ONLINE_1V1', 'CLUB', [
+          playerName.trim() || 'Host',
+          msg.name || 'Friend',
+        ]);
+        ballsRef.current = fresh.balls.map((b) => ({ ...b }));
+        simActiveRef.current = false;
+        setShotInput(DEFAULT_SHOT);
+        setShowOnlineModal(false);
+        setFrame(fresh);
+        mpRef.current.send({ type: 'START', frame: fresh });
+      } else if (msg.type === 'START' || msg.type === 'RERACK') {
+        ballsRef.current = msg.frame.balls.map((b) => ({ ...b }));
+        simActiveRef.current = false;
+        setShotInput(DEFAULT_SHOT);
+        setShowOnlineModal(false);
+        setFrame(msg.frame);
+      } else if (msg.type === 'SHOT') {
+        setShotInput(msg.input);
+        executeShotInternal(msg.input, curr);
+      } else if (msg.type === 'PLACE_CUE') {
+        placeCueBallInternal(msg.x, msg.z, false);
+      } else if (msg.type === 'FOUL_ACTION') {
+        applyFoulActionInternal(msg.action);
+      } else if (msg.type === 'SYNC_FRAME') {
+        if (!simActiveRef.current) {
+          ballsRef.current = msg.frame.balls.map((b) => ({ ...b }));
+          setFrame(msg.frame);
+        }
+      }
+    },
+    [playerName, executeShotInternal, placeCueBallInternal, applyFoulActionInternal]
+  );
+
+  // Store latest message handler in ref so PeerJS instance never goes stale
+  const netMsgHandlerRef = useRef(handleNetMessage);
+  netMsgHandlerRef.current = handleNetMessage;
+
+  const ensureMultiplayer = useCallback(() => {
+    if (!mpRef.current) {
+      mpRef.current = new SnookerMultiplayer({
+        onStatusChange: (status, detail) => {
+          setNetStatus(status);
+          setNetDetail(detail || '');
+        },
+        onMessage: (msg) => netMsgHandlerRef.current(msg),
+        onPeerConnected: () => {
+          snookerAudio.playChalk();
+        },
+        onPeerDisconnected: () => {
+          setFrame((prev) =>
+            prev.mode === 'ONLINE_1V1'
+              ? { ...prev, bannerMessage: 'Opponent disconnected — share the link to reconnect.' }
+              : prev
+          );
+        },
+      });
+    }
+    return mpRef.current;
+  }, []);
+
+  // Auto-detect ?room=CODE invite URL on page load
+  useEffect(() => {
+    const urlCode = readRoomCodeFromUrl();
+    if (urlCode) {
+      setJoinCode(urlCode);
+      setShowOnlineModal(true);
+    }
+    return () => {
+      mpRef.current?.destroy();
+    };
+  }, []);
+
+  const handleHostRoom = () => {
+    snookerAudio.unlock();
+    const mp = ensureMultiplayer();
+    const code = mp.hostRoom();
+    setRoomCode(code);
+    setNetRole('HOST');
+  };
+
+  const handleJoinRoom = () => {
+    snookerAudio.unlock();
+    const mp = ensureMultiplayer();
+    setNetRole('GUEST');
+    setRoomCode(joinCode.toUpperCase());
+    mp.joinRoom(joinCode, playerName);
+  };
+
+  const handleLeaveRoom = () => {
+    mpRef.current?.destroy();
+    setNetStatus('DISCONNECTED');
+    setNetDetail('');
+    setRoomCode(null);
+    setNetRole(null);
+  };
+
+  const handleCopy = async (kind: 'CODE' | 'LINK') => {
+    if (!roomCode) return;
+    const text = kind === 'CODE' ? roomCode : buildInviteUrl(roomCode);
+    try {
+      await navigator.clipboard.writeText(text);
+      setCopiedKey(kind);
+      window.setTimeout(() => setCopiedKey(null), 1800);
+    } catch {
+      // ignore clipboard denial
+    }
+  };
+
+  // Start a fresh match
+  const startGame = useCallback(
+    (mode: GameMode, diff: BotDifficulty = selectedBotDiff) => {
+      snookerAudio.unlock();
+      if (mode === 'ONLINE_1V1') {
+        if (mpRef.current?.role === 'HOST') {
+          const fresh = createNewFrame('ONLINE_1V1', 'CLUB', frameRef.current.playerNames);
+          ballsRef.current = fresh.balls.map((b) => ({ ...b }));
+          simActiveRef.current = false;
+          setShotInput(DEFAULT_SHOT);
+          setFrame(fresh);
+          mpRef.current.send({ type: 'RERACK', frame: fresh });
+        } else {
+          setShowOnlineModal(true);
+        }
+        return;
+      }
+      handleLeaveRoom();
+      const fresh = createNewFrame(mode, diff);
+      ballsRef.current = fresh.balls.map((b) => ({ ...b }));
+      simActiveRef.current = false;
+      setHistory([]);
+      setFreePlacement(false);
+      setShotInput(DEFAULT_SHOT);
+      setShowOnlineModal(false);
+      setFrame(fresh);
+    },
+    [selectedBotDiff]
+  );
+
+  // Fixed-timestep physics animation loop while simulating
+  useEffect(() => {
+    if (frame.phase !== 'SIMULATING') return;
+    let rafId = 0;
+    let lastTime = performance.now();
+    let accumulator = 0;
+    let lastBallSound = 0;
+    let lastCushionSound = 0;
+
+    const tick = (now: number) => {
+      const dtSec = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+      accumulator += dtSec;
+
+      let moving = true;
+      let steps = 0;
+      while (accumulator >= PHYSICS_DT && steps < 18) {
+        moving = stepPhysics(ballsRef.current, PHYSICS_DT, simSummaryRef.current, {
+          onBallCollision: (spd) => {
+            if (now - lastBallSound > 24 && spd > 0.1) {
+              snookerAudio.playBallHit(spd);
+              lastBallSound = now;
+            }
+          },
+          onCushionCollision: (spd) => {
+            if (now - lastCushionSound > 45 && spd > 0.12) {
+              snookerAudio.playCushionHit(spd);
+              lastCushionSound = now;
+            }
+          },
+          onPocket: () => {
+            snookerAudio.playPocketDrop();
+          },
+        });
+        accumulator -= PHYSICS_DT;
+        steps++;
+      }
+
+      if (!moving) {
+        simActiveRef.current = false;
+        setFrame((prev) => {
+          const snapshot: FrameState = {
+            ...prev,
+            balls: ballsRef.current.map((b) => ({ ...b })),
+          };
+          const resolved = resolveShot(snapshot, simSummaryRef.current);
+          // Host acts as authoritative state sync in Online 1v1 so balls never drift
+          if (resolved.mode === 'ONLINE_1V1' && mpRef.current?.role === 'HOST') {
+            mpRef.current.send({ type: 'SYNC_FRAME', frame: resolved });
+          }
+          return resolved;
+        });
+        return;
+      }
+
+      rafId = requestAnimationFrame(tick);
+    };
+
+    rafId = requestAnimationFrame(tick);
+    return () => cancelAnimationFrame(rafId);
+  }, [frame.phase]);
+
+  // Bot turn thinker
+  useEffect(() => {
+    if (frame.phase !== 'BOT_THINKING' || frame.mode !== 'BOT') return;
+    const timer = window.setTimeout(() => {
+      const botShot = chooseBotShot(frame, frame.botDifficulty);
+      setShotInput(botShot);
+      window.setTimeout(() => {
+        executeShotInternal(botShot, frame);
+      }, 650);
+    }, 900);
+    return () => window.clearTimeout(timer);
+  }, [frame, executeShotInternal]);
+
+  // Live curved trajectory prediction (includes spin & cue elevation massé!)
+  const prediction = useMemo(() => {
+    if (frame.phase !== 'AIMING' && frame.phase !== 'BALL_IN_HAND') {
+      return {
+        cuePath: [],
+        impactPoint: null,
+        hitBallId: null,
+        hitBallColor: null,
+        objectPath: [],
+        postCuePath: [],
+        isLegalFirstHit: true,
+      };
+    }
+    return predictShot(frame.balls, shotInput, (color) =>
+      frame.mode === 'PRACTICE' ? true : isColorLegal(frame, color)
+    );
+  }, [frame, shotInput]);
+
+  // Handlers
+  const handleAimDrag = useCallback((deltaRad: number) => {
+    setShotInput((prev) => ({ ...prev, aimAngle: prev.aimAngle + deltaRad }));
+  }, []);
+
+  const handlePlaceCueBall = useCallback(
+    (x: number, z: number) => {
+      const curr = frameRef.current;
+      if (curr.mode === 'ONLINE_1V1') {
+        const localIdx: 0 | 1 = netRole === 'HOST' ? 0 : 1;
+        if (curr.currentPlayer !== localIdx || curr.phase !== 'BALL_IN_HAND') return;
+        mpRef.current?.send({ type: 'PLACE_CUE', x, z, byPlayer: localIdx });
+      }
+      placeCueBallInternal(x, z, freePlacement);
+    },
+    [freePlacement, netRole, placeCueBallInternal]
+  );
+
+  const handleFoulAction = (action: 'PLAY' | 'FREE_BALL' | 'REPLAY') => {
+    if (frame.mode === 'ONLINE_1V1') {
+      const localIdx: 0 | 1 = netRole === 'HOST' ? 0 : 1;
+      if (frame.currentPlayer !== localIdx) return;
+      mpRef.current?.send({ type: 'FOUL_ACTION', action, byPlayer: localIdx });
+    }
+    applyFoulActionInternal(action);
+  };
+
+  const handleUndo = () => {
+    if (history.length === 0) return;
+    const last = history[history.length - 1];
+    setHistory((prev) => prev.slice(0, -1));
+    simActiveRef.current = false;
+    ballsRef.current = last.frame.balls.map((b) => ({ ...b }));
+    setShotInput(last.shotInput);
+    setFrame(last.frame);
+  };
+
+  const handleCycleCamera = () => {
+    setCameraMode((prev) => (prev === 'PLAYER' ? 'OVERHEAD' : prev === 'OVERHEAD' ? 'MASSE' : 'PLAYER'));
+  };
+
+  const handleElevationChange = (deg: number) => {
+    setShotInput((prev) => ({ ...prev, elevationDeg: deg }));
+    if (deg >= 25 && cameraMode === 'OVERHEAD') {
+      setCameraMode('MASSE');
+    }
+  };
+
+  const isLocalTurn =
+    frame.mode === 'ONLINE_1V1'
+      ? frame.currentPlayer === (netRole === 'HOST' ? 0 : 1)
+      : !(frame.mode === 'BOT' && frame.currentPlayer === 1);
+
+  const canShoot = (frame.phase === 'AIMING' || frame.phase === 'BALL_IN_HAND') && isLocalTurn;
+  const canPlaceCue =
+    (frame.phase === 'BALL_IN_HAND' && isLocalTurn) || (freePlacement && frame.mode === 'PRACTICE');
+
+  const legalColors = getLegalTargetColors(frame);
+  const pointsLeft = getPointsRemaining(frame);
+  const scoreDiff = Math.abs(frame.scores[0] - frame.scores[1]);
+  const snookersNeeded =
+    frame.mode !== 'PRACTICE' && scoreDiff > pointsLeft && pointsLeft > 0
+      ? Math.ceil((scoreDiff - pointsLeft) / 4)
+      : 0;
+
+  return (
+    <div className="relative w-screen h-screen overflow-hidden bg-[#090d0b]">
+      {/* Full-viewport 3D Table */}
+      <SnookerScene
+        ballsRef={ballsRef}
+        shotInput={shotInput}
+        prediction={prediction}
+        cameraMode={cameraMode}
+        showCueAndGuides={canShoot}
+        cueStrikeAnimRef={cueStrikeAnimRef}
+        ballInHand={frame.phase === 'BALL_IN_HAND' && isLocalTurn}
+        freePlacement={freePlacement}
+        onAimDrag={handleAimDrag}
+        onPlaceCueBall={handlePlaceCueBall}
+      />
+
+      {/* TOP SCOREBOARD BAR (visible during gameplay) */}
+      {frame.phase !== 'MENU' && (
+        <div className="pointer-events-none fixed top-0 inset-x-0 z-20 p-2.5 sm:p-3 flex flex-wrap items-start justify-between gap-2">
+          {/* Scoreboard Pill */}
+          <div className="pointer-events-auto flex items-center gap-2 sm:gap-3 bg-[#0c1410]/90 backdrop-blur-md border border-[#d4af37]/35 rounded-2xl px-3 py-2 shadow-2xl">
+            {/* Player 1 */}
+            <div
+              className={`flex items-center gap-2 px-2.5 py-1 rounded-xl transition ${
+                frame.currentPlayer === 0
+                  ? 'bg-[#d4af37]/20 border border-[#d4af37]/50'
+                  : 'opacity-70'
+              }`}
+            >
+              <div className="text-left leading-tight">
+                <div className="text-[10px] uppercase tracking-wider text-[#d4af37] font-semibold">
+                  {frame.playerNames[0]}
+                </div>
+                <div className="text-lg sm:text-xl font-bold tabular-nums text-white">
+                  {frame.scores[0]}
+                </div>
+              </div>
+            </div>
+
+            {/* Center Info */}
+            <div className="flex flex-col items-center px-2 border-x border-white/10 min-w-[96px]">
+              <div className="flex items-center gap-1.5">
+                {legalColors.slice(0, 1).map((c) => (
+                  <span
+                    key={c}
+                    className="w-2.5 h-2.5 rounded-full border border-white/40 inline-block"
+                    style={{ backgroundColor: BALL_HEX[c] }}
+                  />
+                ))}
+                <span className="text-[10px] font-semibold uppercase tracking-wider text-[#e5e0d4]">
+                  {getBallOnLabel(frame)}
+                </span>
+              </div>
+              <div className="text-[10px] text-[#a7b3ab] tabular-nums mt-0.5">
+                Break <strong className="text-emerald-300">{frame.currentBreak}</strong>
+                {frame.mode !== 'PRACTICE' && (
+                  <> · Left <strong className="text-white">{pointsLeft}</strong></>
+                )}
+              </div>
+              {snookersNeeded > 0 && (
+                <div className="text-[9px] text-amber-300 font-semibold mt-0.5">
+                  {snookersNeeded} snooker{snookersNeeded > 1 ? 's' : ''} needed
+                </div>
+              )}
+            </div>
+
+            {/* Player 2 / Bot */}
+            {frame.mode !== 'PRACTICE' && (
+              <div
+                className={`flex items-center gap-2 px-2.5 py-1 rounded-xl transition ${
+                  frame.currentPlayer === 1
+                    ? 'bg-[#d4af37]/20 border border-[#d4af37]/50'
+                    : 'opacity-70'
+                }`}
+              >
+                <div className="text-right leading-tight">
+                  <div className="text-[10px] uppercase tracking-wider text-[#d4af37] font-semibold">
+                    {frame.playerNames[1]}
+                  </div>
+                  <div className="text-lg sm:text-xl font-bold tabular-nums text-white">
+                    {frame.scores[1]}
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+
+          {/* Right Utility Controls */}
+          <div className="pointer-events-auto flex items-center gap-1.5">
+            {frame.mode === 'ONLINE_1V1' && (
+              <div
+                className={`h-9 px-2.5 rounded-xl backdrop-blur border text-[11px] font-semibold flex items-center gap-1.5 ${
+                  netStatus === 'CONNECTED'
+                    ? 'bg-emerald-950/85 border-emerald-500/40 text-emerald-300'
+                    : 'bg-amber-950/85 border-amber-500/40 text-amber-300'
+                }`}
+                title={netDetail || 'Peer-to-peer room status'}
+              >
+                {netStatus === 'CONNECTED' ? <Wifi className="w-3.5 h-3.5" /> : <WifiOff className="w-3.5 h-3.5" />}
+                <span className="hidden sm:inline">{roomCode || '1v1'}</span>
+              </div>
+            )}
+
+            {frame.mode === 'PRACTICE' && (
+              <>
+                <button
+                  type="button"
+                  onClick={handleUndo}
+                  disabled={history.length === 0 || frame.phase === 'SIMULATING'}
+                  className="h-9 px-2.5 rounded-xl bg-[#0c1410]/90 backdrop-blur border border-white/15 text-xs font-medium text-[#e7e2d5] hover:border-[#d4af37]/60 flex items-center gap-1.5 disabled:opacity-35 cursor-pointer"
+                  title="Undo last shot"
+                >
+                  <Undo2 className="w-3.5 h-3.5 text-[#d4af37]" />
+                  <span className="hidden sm:inline">Undo</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setFreePlacement((v) => !v)}
+                  className={`h-9 px-2.5 rounded-xl backdrop-blur border text-xs font-medium flex items-center gap-1.5 cursor-pointer ${
+                    freePlacement
+                      ? 'bg-amber-500/25 border-amber-400 text-amber-200'
+                      : 'bg-[#0c1410]/90 border-white/15 text-[#e7e2d5] hover:border-[#d4af37]/60'
+                  }`}
+                  title="Click anywhere on table to move cue ball"
+                >
+                  <Move className="w-3.5 h-3.5" />
+                  <span className="hidden sm:inline">Place Ball</span>
+                </button>
+              </>
+            )}
+
+            <button
+              type="button"
+              onClick={() => setShowSpinPad((v) => !v)}
+              className="h-9 px-2.5 rounded-xl bg-[#0c1410]/90 backdrop-blur border border-white/15 text-xs font-medium text-[#e7e2d5] hover:border-[#d4af37]/60 flex items-center gap-1.5 cursor-pointer"
+              title="Toggle Spin & Angle panel"
+            >
+              <SlidersHorizontal className="w-3.5 h-3.5 text-[#d4af37]" />
+              <span className="hidden sm:inline">Spin</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleCycleCamera}
+              className="h-9 px-2.5 rounded-xl bg-[#0c1410]/90 backdrop-blur border border-white/15 text-xs font-medium text-[#e7e2d5] hover:border-[#d4af37]/60 flex items-center gap-1.5 cursor-pointer"
+              title="Switch Camera (Player / Overhead / Massé)"
+            >
+              <Camera className="w-3.5 h-3.5 text-[#d4af37]" />
+              <span className="hidden sm:inline">{cameraMode}</span>
+            </button>
+
+            <button
+              type="button"
+              onClick={handleToggleMute}
+              className="w-9 h-9 rounded-xl bg-[#0c1410]/90 backdrop-blur border border-white/15 flex items-center justify-center text-[#e7e2d5] hover:border-[#d4af37]/60 cursor-pointer"
+              title={muted ? 'Unmute' : 'Mute'}
+            >
+              {muted ? <VolumeX className="w-4 h-4 text-red-400" /> : <Volume2 className="w-4 h-4 text-[#d4af37]" />}
+            </button>
+
+            <button
+              type="button"
+              onClick={() => startGame(frame.mode, frame.botDifficulty)}
+              className="w-9 h-9 rounded-xl bg-[#0c1410]/90 backdrop-blur border border-white/15 flex items-center justify-center text-[#e7e2d5] hover:border-[#d4af37]/60 cursor-pointer"
+              title="Re-rack frame"
+            >
+              <RotateCw className="w-4 h-4 text-[#d4af37]" />
+            </button>
+
+            <button
+              type="button"
+              onClick={() => {
+                handleLeaveRoom();
+                setFrame((prev) => ({ ...prev, phase: 'MENU' }));
+              }}
+              className="w-9 h-9 rounded-xl bg-[#0c1410]/90 backdrop-blur border border-white/15 flex items-center justify-center text-[#e7e2d5] hover:border-[#d4af37]/60 cursor-pointer"
+              title="Main Menu"
+            >
+              <Home className="w-4 h-4 text-[#d4af37]" />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Status Banner */}
+      {frame.phase !== 'MENU' && (frame.bannerMessage || !isLocalTurn) && (
+        <div className="pointer-events-none fixed top-[74px] sm:top-[76px] left-1/2 -translate-x-1/2 z-10 max-w-[92vw]">
+          <div className="bg-[#0b130e]/85 backdrop-blur-sm border border-[#d4af37]/25 rounded-full px-4 py-1 text-[11px] sm:text-xs text-[#f0eadc] whitespace-nowrap overflow-hidden text-ellipsis shadow-lg">
+            {frame.phase === 'BOT_THINKING'
+              ? 'Bot is lining up a shot...'
+              : frame.mode === 'ONLINE_1V1' && !isLocalTurn && frame.phase !== 'SIMULATING'
+              ? `Waiting for ${frame.playerNames[frame.currentPlayer]}'s shot...`
+              : canPlaceCue && frame.phase === 'BALL_IN_HAND'
+              ? 'Tap inside the glowing D-zone to place the cue ball'
+              : frame.bannerMessage}
+          </div>
+        </div>
+      )}
+
+      {/* LEFT SIDE: Spin & Cue Elevation Angle Pad */}
+      {frame.phase !== 'MENU' && showSpinPad && (
+        <div className="fixed left-3 bottom-20 sm:bottom-5 z-20">
+          <SpinElevationPad
+            spinX={shotInput.spinX}
+            spinY={shotInput.spinY}
+            elevationDeg={shotInput.elevationDeg}
+            onSpinChange={(spinX, spinY) => setShotInput((prev) => ({ ...prev, spinX, spinY }))}
+            onElevationChange={handleElevationChange}
+            disabled={!canShoot}
+          />
+        </div>
+      )}
+
+      {/* BOTTOM CENTER: Brass Fine-Tune Aim Wheel */}
+      {frame.phase !== 'MENU' && (
+        <div className="fixed bottom-3 left-1/2 -translate-x-1/2 z-20">
+          <AimWheel
+            aimAngle={shotInput.aimAngle}
+            onNudge={handleAimDrag}
+            disabled={!canShoot}
+          />
+        </div>
+      )}
+
+      {/* RIGHT SIDE: Power Slider + Strike Button */}
+      {frame.phase !== 'MENU' && (
+        <div className="fixed right-3 bottom-20 sm:bottom-5 z-20 bg-[#0e1712]/88 backdrop-blur-md border border-[#d4af37]/30 rounded-2xl p-3 shadow-2xl flex flex-col items-center gap-2.5 w-[90px]">
+          <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#d4af37]">
+            Power
+          </span>
+
+          {/* Visual Vertical Power Meter */}
+          <div className="relative h-32 w-8 rounded-full bg-black/45 border border-white/15 overflow-hidden flex items-end">
+            <div
+              className="power-bar-fill w-full rounded-b-full transition-all duration-75"
+              style={{ height: `${Math.round(shotInput.power * 100)}%` }}
+            />
+            <input
+              type="range"
+              min={8}
+              max={100}
+              value={Math.round(shotInput.power * 100)}
+              disabled={!canShoot}
+              onChange={(e) =>
+                setShotInput((prev) => ({ ...prev, power: Number(e.target.value) / 100 }))
+              }
+              aria-label="Shot power"
+              className="absolute inset-0 opacity-0 cursor-ns-resize"
+              style={{ writingMode: 'vertical-lr', direction: 'rtl' } as React.CSSProperties}
+            />
+          </div>
+
+          <span className="text-xs font-bold text-white tabular-nums">
+            {Math.round(shotInput.power * 100)}%
+          </span>
+
+          <button
+            type="button"
+            disabled={!canShoot}
+            onClick={() => executeShot(shotInput, frame)}
+            className="w-full py-2.5 rounded-xl bg-gradient-to-b from-[#e5c158] to-[#b88f1e] hover:from-[#f0d16e] hover:to-[#c99e27] text-[#111713] font-bold text-xs uppercase tracking-wider shadow-lg disabled:opacity-35 cursor-pointer flex items-center justify-center gap-1"
+          >
+            <Play className="w-3.5 h-3.5 fill-current" /> Hit
+          </button>
+        </div>
+      )}
+
+      {/* FOUL CHOICE MODAL */}
+      {frame.phase === 'FOUL_CHOICE' && frame.lastFoul && (
+        <div className="fixed inset-0 z-40 bg-black/55 backdrop-blur-xs flex items-center justify-center p-4">
+          <div className="bg-[#101a14] border border-[#d4af37]/45 rounded-3xl p-6 max-w-md w-full shadow-2xl">
+            <div className="flex items-center gap-2.5 text-amber-400 mb-2">
+              <ShieldAlert className="w-6 h-6" />
+              <h2 className="font-display text-2xl font-bold text-white">
+                Foul · +{frame.lastFoul.points} Points
+              </h2>
+            </div>
+            <p className="text-sm text-[#d4cec0] mb-4">{frame.lastFoul.reason}</p>
+            {frame.lastFoul.isMiss && (
+              <p className="text-xs text-amber-300 mb-4">
+                Consecutive misses: {frame.lastFoul.missCount} / 3
+              </p>
+            )}
+
+            {frame.mode === 'ONLINE_1V1' && !isLocalTurn ? (
+              <p className="text-sm text-[#c7c0b0] italic">
+                Waiting for {frame.playerNames[frame.currentPlayer]} to decide...
+              </p>
+            ) : (
+              <div className="flex flex-col gap-2.5">
+                <button
+                  type="button"
+                  onClick={() => handleFoulAction('PLAY')}
+                  className="w-full py-2.5 rounded-xl bg-[#d4af37] text-[#111713] font-bold text-sm hover:bg-[#e5c452] cursor-pointer"
+                >
+                  Play from here
+                </button>
+
+                {frame.lastFoul.freeBallAvailable && (
+                  <button
+                    type="button"
+                    onClick={() => handleFoulAction('FREE_BALL')}
+                    className="w-full py-2.5 rounded-xl bg-emerald-600 text-white font-semibold text-sm hover:bg-emerald-500 cursor-pointer"
+                  >
+                    Take Free Ball (Snookered after foul)
+                  </button>
+                )}
+
+                {frame.lastFoul.canAskReplay && (
+                  <button
+                    type="button"
+                    onClick={() => handleFoulAction('REPLAY')}
+                    className="w-full py-2.5 rounded-xl bg-white/10 border border-white/15 text-white font-semibold text-sm hover:bg-white/20 cursor-pointer"
+                  >
+                    Put opponent back in
+                  </button>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* FRAME OVER MODAL */}
+      {frame.phase === 'FRAME_OVER' && (
+        <div className="fixed inset-0 z-40 bg-black/65 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#101a14] border border-[#d4af37]/50 rounded-3xl p-7 max-w-md w-full text-center shadow-2xl">
+            <Trophy className="w-12 h-12 text-[#d4af37] mx-auto mb-3" />
+            <h2 className="font-display text-3xl font-bold text-white mb-1">
+              Frame Complete
+            </h2>
+            <p className="text-sm text-[#cfc9ba] mb-5">{frame.bannerMessage}</p>
+            <div className="grid grid-cols-2 gap-3 mb-6">
+              <div className="bg-black/30 rounded-2xl p-3 border border-white/10">
+                <div className="text-[11px] uppercase text-[#d4af37]">{frame.playerNames[0]}</div>
+                <div className="text-2xl font-bold text-white tabular-nums">{frame.scores[0]}</div>
+                <div className="text-[10px] text-[#9aa89e]">High Break: {frame.highestBreak[0]}</div>
+              </div>
+              <div className="bg-black/30 rounded-2xl p-3 border border-white/10">
+                <div className="text-[11px] uppercase text-[#d4af37]">{frame.playerNames[1]}</div>
+                <div className="text-2xl font-bold text-white tabular-nums">{frame.scores[1]}</div>
+                <div className="text-[10px] text-[#9aa89e]">High Break: {frame.highestBreak[1]}</div>
+              </div>
+            </div>
+            <div className="flex gap-2.5">
+              <button
+                type="button"
+                onClick={() => startGame(frame.mode, frame.botDifficulty)}
+                className="flex-1 py-3 rounded-xl bg-[#d4af37] text-[#111713] font-bold text-sm hover:bg-[#e7c655] cursor-pointer"
+              >
+                {frame.mode === 'ONLINE_1V1' && netRole === 'GUEST' ? 'Waiting for Host...' : 'Play Another Frame'}
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  handleLeaveRoom();
+                  setFrame((prev) => ({ ...prev, phase: 'MENU' }));
+                }}
+                className="px-4 py-3 rounded-xl bg-white/10 text-white text-sm font-semibold hover:bg-white/20 cursor-pointer"
+              >
+                Menu
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+
+      {/* ONLINE 1v1 FREE P2P ROOM MODAL */}
+      {showOnlineModal && (
+        <div className="fixed inset-0 z-50 bg-black/75 backdrop-blur-sm flex items-center justify-center p-4">
+          <div className="bg-[#101a14] border border-[#d4af37]/45 rounded-3xl p-6 max-w-md w-full shadow-2xl relative">
+            <button
+              type="button"
+              onClick={() => setShowOnlineModal(false)}
+              className="absolute top-4 right-4 w-8 h-8 rounded-lg bg-white/5 hover:bg-white/15 flex items-center justify-center text-[#c7c0b0] cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+
+            <div className="flex items-center gap-2.5 mb-1">
+              <Link2 className="w-5 h-5 text-[#d4af37]" />
+              <h3 className="font-display text-2xl font-bold text-white">Online 1v1 Room</h3>
+            </div>
+            <p className="text-xs text-[#b7c1ba] mb-4">
+              Free peer-to-peer live match — no account or sign-in needed.
+            </p>
+
+            {/* Display Name */}
+            <label className="block mb-4">
+              <span className="text-[10px] uppercase tracking-[0.14em] text-[#d4af37] font-semibold">
+                Your Name
+              </span>
+              <input
+                type="text"
+                maxLength={16}
+                value={playerName}
+                onChange={(e) => setPlayerName(e.target.value)}
+                placeholder="Enter your name"
+                className="mt-1 w-full px-3.5 py-2.5 rounded-xl bg-black/35 border border-white/15 text-sm text-white focus:outline-none focus:border-[#d4af37]"
+              />
+            </label>
+
+            {/* Waiting as Host */}
+            {netRole === 'HOST' && roomCode && netStatus !== 'ERROR' ? (
+              <div className="bg-black/35 border border-[#d4af37]/35 rounded-2xl p-4 text-center mb-3">
+                <div className="text-[10px] uppercase tracking-[0.18em] text-[#b7c1ba] mb-1">
+                  Share Room Code
+                </div>
+                <div className="text-3xl font-bold tracking-[0.22em] text-[#fff2c2] mb-3">
+                  {roomCode}
+                </div>
+                <div className="flex gap-2">
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('LINK')}
+                    className="flex-1 py-2 rounded-xl bg-[#d4af37] text-[#111713] font-bold text-xs flex items-center justify-center gap-1.5 cursor-pointer"
+                  >
+                    {copiedKey === 'LINK' ? <Check className="w-3.5 h-3.5" /> : <Link2 className="w-3.5 h-3.5" />}
+                    {copiedKey === 'LINK' ? 'Link Copied!' : 'Copy Invite Link'}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => handleCopy('CODE')}
+                    className="px-3 py-2 rounded-xl bg-white/10 text-white text-xs font-semibold flex items-center gap-1 cursor-pointer"
+                  >
+                    {copiedKey === 'CODE' ? <Check className="w-3.5 h-3.5" /> : <Copy className="w-3.5 h-3.5" />}
+                    Code
+                  </button>
+                </div>
+                <div className="mt-3 text-[11px] text-emerald-300 animate-pulse">
+                  {netDetail || 'Waiting for your friend to join...'}
+                </div>
+                <button
+                  type="button"
+                  onClick={handleLeaveRoom}
+                  className="mt-2 text-[11px] text-[#9aa89e] hover:text-white underline cursor-pointer"
+                >
+                  Cancel Room
+                </button>
+              </div>
+            ) : (
+              <div className="space-y-3">
+                <button
+                  type="button"
+                  onClick={handleHostRoom}
+                  className="w-full py-3 rounded-xl bg-gradient-to-b from-[#e5c158] to-[#b88f1e] text-[#101712] font-bold text-sm shadow-lg cursor-pointer"
+                >
+                  Create New Room Link
+                </button>
+
+                <div className="flex items-center gap-2 text-[10px] uppercase tracking-widest text-white/35">
+                  <div className="flex-1 h-px bg-white/10" /> or join <div className="flex-1 h-px bg-white/10" />
+                </div>
+
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    maxLength={6}
+                    value={joinCode}
+                    onChange={(e) => setJoinCode(e.target.value.toUpperCase().replace(/[^A-Z0-9]/g, ''))}
+                    placeholder="ROOM CODE"
+                    className="flex-1 px-3.5 py-2.5 rounded-xl bg-black/35 border border-white/15 text-sm uppercase tracking-[0.2em] text-center text-white focus:outline-none focus:border-[#d4af37]"
+                  />
+                  <button
+                    type="button"
+                    disabled={joinCode.length < 4 || netStatus === 'CONNECTING'}
+                    onClick={handleJoinRoom}
+                    className="px-5 py-2.5 rounded-xl bg-emerald-600 hover:bg-emerald-500 text-white font-bold text-sm disabled:opacity-40 cursor-pointer"
+                  >
+                    Join
+                  </button>
+                </div>
+
+                {netStatus === 'CONNECTING' && (
+                  <p className="text-xs text-sky-300 text-center">{netDetail}</p>
+                )}
+                {netStatus === 'ERROR' && (
+                  <p className="text-xs text-red-400 text-center">{netDetail}</p>
+                )}
+              </div>
+            )}
+          </div>
+        </div>
+      )}
+
+      {/* FULL-SCREEN WELCOME / MODE MENU */}
+      {frame.phase === 'MENU' && (
+        <div className="fixed inset-0 z-30 bg-gradient-to-t from-[#080d0a]/95 via-[#09110c]/75 to-[#09110c]/45 backdrop-blur-[2px] flex items-center justify-center p-4">
+          <div className="max-w-xl w-full bg-[#0e1712]/92 border border-[#d4af37]/40 rounded-3xl p-6 sm:p-8 shadow-2xl">
+            <div className="flex items-center gap-2 text-[#d4af37] text-[11px] font-semibold uppercase tracking-[0.22em] mb-2">
+              <Sparkles className="w-3.5 h-3.5" /> Official 15-Red British Snooker
+            </div>
+            <h1 className="font-display text-4xl sm:text-5xl font-bold text-white tracking-tight mb-2">
+              Crucible 147
+            </h1>
+            <p className="text-sm text-[#c8c2b4] mb-6 leading-relaxed">
+              Realistic 3D physics with curved spin guidelines, cue elevation for swerve &amp; massé
+              shots, fine-tune aim wheel, full rules engine, and zero paywalls.
+            </p>
+
+            {/* Bot Difficulty Selector */}
+            <div className="mb-5">
+              <div className="text-[10px] uppercase tracking-[0.16em] text-[#d4af37] font-semibold mb-2">
+                Bot Difficulty
+              </div>
+              <div className="grid grid-cols-3 gap-2">
+                {(['CLUB', 'COUNTY', 'PRO'] as BotDifficulty[]).map((diff) => (
+                  <button
+                    key={diff}
+                    type="button"
+                    onClick={() => setSelectedBotDiff(diff)}
+                    className={`py-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
+                      selectedBotDiff === diff
+                        ? 'bg-[#d4af37]/25 border-[#d4af37] text-[#fff4d1]'
+                        : 'bg-black/25 border-white/10 text-[#b5bfb8] hover:border-white/25'
+                    }`}
+                  >
+                    {diff[0] + diff.slice(1).toLowerCase()}
+                  </button>
+                ))}
+              </div>
+            </div>
+
+            {/* Mode Cards */}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <button
+                type="button"
+                onClick={() => startGame('BOT', selectedBotDiff)}
+                className="p-4 rounded-2xl bg-gradient-to-br from-[#e5c158] to-[#b58d1b] text-[#101712] text-left hover:brightness-105 transition shadow-xl cursor-pointer"
+              >
+                <Bot className="w-5 h-5 mb-2" />
+                <div className="font-bold text-base">Vs {selectedBotDiff[0] + selectedBotDiff.slice(1).toLowerCase()} Bot</div>
+                <div className="text-xs opacity-80">Full match · 15 reds + colours</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => startGame('PRACTICE')}
+                className="p-4 rounded-2xl bg-white/8 border border-white/15 text-white text-left hover:border-[#d4af37]/60 hover:bg-white/12 transition cursor-pointer"
+              >
+                <Crosshair className="w-5 h-5 text-[#d4af37] mb-2" />
+                <div className="font-bold text-base">Solo Practice</div>
+                <div className="text-xs text-[#b7c1ba]">Undo shots, free ball placement</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => startGame('LOCAL_1V1')}
+                className="p-4 rounded-2xl bg-white/8 border border-white/15 text-white text-left hover:border-[#d4af37]/60 hover:bg-white/12 transition cursor-pointer"
+              >
+                <Users className="w-5 h-5 text-emerald-400 mb-2" />
+                <div className="font-bold text-base">Local 1v1</div>
+                <div className="text-xs text-[#b7c1ba]">Pass &amp; play on one device</div>
+              </button>
+
+              <button
+                type="button"
+                onClick={() => setShowOnlineModal(true)}
+                className="p-4 rounded-2xl bg-white/8 border border-[#d4af37]/45 text-white text-left hover:bg-[#d4af37]/10 transition cursor-pointer"
+              >
+                <Link2 className="w-5 h-5 text-sky-400 mb-2" />
+                <div className="font-bold text-base">Online 1v1</div>
+                <div className="text-xs text-[#b7c1ba]">Free room link · live WebRTC</div>
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export default App;

@@ -1,0 +1,130 @@
+import { BALL_DIAMETER, POCKETS } from './constants';
+import { getLegalTargetColors } from './rules';
+import type { BallState, BotDifficulty, FrameState, ShotInput } from './types';
+
+function isPathClear(
+  balls: BallState[],
+  x1: number,
+  z1: number,
+  x2: number,
+  z2: number,
+  ignoreIds: Set<string>
+): boolean {
+  const dx = x2 - x1;
+  const dz = z2 - z1;
+  const lenSq = dx * dx + dz * dz;
+  if (lenSq < 1e-8) return true;
+  const clearanceSq = (BALL_DIAMETER + 0.004) * (BALL_DIAMETER + 0.004);
+
+  for (const b of balls) {
+    if (b.potted || ignoreIds.has(b.id)) continue;
+    const t = Math.max(0, Math.min(1, ((b.x - x1) * dx + (b.z - z1) * dz) / lenSq));
+    if (t <= 0.01 || t >= 0.99) continue;
+    const px = x1 + t * dx;
+    const pz = z1 + t * dz;
+    const ex = b.x - px;
+    const ez = b.z - pz;
+    if (ex * ex + ez * ez < clearanceSq) return false;
+  }
+  return true;
+}
+
+export function chooseBotShot(frame: FrameState, difficulty: BotDifficulty): ShotInput {
+  const cue = frame.balls.find((b) => b.color === 'cue');
+  if (!cue || cue.potted) {
+    return { aimAngle: 0, power: 0.4, spinX: 0, spinY: 0, elevationDeg: 0 };
+  }
+
+  const legalColors = getLegalTargetColors(frame);
+  const targets = frame.balls.filter((b) => !b.potted && legalColors.includes(b.color));
+
+  if (targets.length === 0) {
+    return { aimAngle: 0, power: 0.35, spinX: 0, spinY: 0, elevationDeg: 0 };
+  }
+
+  let bestScore = -Infinity;
+  let bestShot: ShotInput | null = null;
+
+  for (const target of targets) {
+    for (const pocket of POCKETS) {
+      // Vector from target ball to pocket
+      const tpx = pocket.x - target.x;
+      const tpz = pocket.z - target.z;
+      const tpDist = Math.hypot(tpx, tpz);
+      if (tpDist < 0.05) continue;
+
+      const tpnx = tpx / tpDist;
+      const tpnz = tpz / tpDist;
+
+      // Ghost ball position behind target along the line to pocket
+      const ghostX = target.x - tpnx * BALL_DIAMETER;
+      const ghostZ = target.z - tpnz * BALL_DIAMETER;
+
+      // Cue to ghost vector
+      const cgx = ghostX - cue.x;
+      const cgz = ghostZ - cue.z;
+      const cgDist = Math.hypot(cgx, cgz);
+      if (cgDist < 0.04) continue;
+
+      const cgnx = cgx / cgDist;
+      const cgnz = cgz / cgDist;
+
+      // Cut angle alignment (1 = dead straight, 0 = 90 deg impossible)
+      const alignment = cgnx * tpnx + cgnz * tpnz;
+      if (alignment < 0.18) continue;
+
+      // Obstruction checks
+      const cueClear = isPathClear(frame.balls, cue.x, cue.z, ghostX, ghostZ, new Set([cue.id, target.id]));
+      const objClear = isPathClear(frame.balls, target.x, target.z, pocket.x, pocket.z, new Set([cue.id, target.id]));
+      if (!cueClear || !objClear) continue;
+
+      // Prefer higher-value colours when on colour, straighter cuts, shorter distances
+      const valueBonus = frame.targetPhase === 'COLOR' ? target.value * 0.15 : 0;
+      const score = alignment * 3.0 - (cgDist + tpDist) * 0.65 + valueBonus;
+
+      if (score > bestScore) {
+        bestScore = score;
+        const angle = Math.atan2(cgz, cgx);
+        const idealPower = Math.min(0.86, Math.max(0.28, 0.24 + (cgDist + tpDist) * 0.14 + (1 - alignment) * 0.18));
+        bestShot = {
+          aimAngle: angle,
+          power: idealPower,
+          spinX: 0,
+          spinY: difficulty === 'PRO' && alignment > 0.7 ? 0.25 : 0,
+          elevationDeg: 0,
+        };
+      }
+    }
+  }
+
+  // Fallback safety / escape shot toward nearest legal target
+  if (!bestShot) {
+    let nearest = targets[0];
+    let nearestDist = Infinity;
+    for (const t of targets) {
+      const d = Math.hypot(t.x - cue.x, t.z - cue.z);
+      if (d < nearestDist) {
+        nearestDist = d;
+        nearest = t;
+      }
+    }
+    const angle = Math.atan2(nearest.z - cue.z, nearest.x - cue.x);
+    bestShot = {
+      aimAngle: angle,
+      power: Math.min(0.55, Math.max(0.28, 0.22 + nearestDist * 0.14)),
+      spinX: 0,
+      spinY: 0,
+      elevationDeg: 0,
+    };
+  }
+
+  // Apply realistic difficulty variance
+  const angleSpread = difficulty === 'CLUB' ? 0.045 : difficulty === 'COUNTY' ? 0.018 : 0.005;
+  const powerSpread = difficulty === 'CLUB' ? 0.12 : difficulty === 'COUNTY' ? 0.05 : 0.02;
+
+  return {
+    ...bestShot,
+    aimAngle: bestShot.aimAngle + (Math.random() - 0.5) * angleSpread,
+    power: Math.max(0.2, Math.min(0.95, bestShot.power + (Math.random() - 0.5) * powerSpread)),
+  };
+}
