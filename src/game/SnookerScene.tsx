@@ -389,7 +389,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     scene.fog = new THREE.Fog('#231914', 6.5, 16);
 
     const renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
-    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.setPixelRatio(Math.min(window.devicePixelRatio, 1.75));
     renderer.setSize(container.clientWidth, container.clientHeight);
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
@@ -414,21 +414,17 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     const hemi = new THREE.HemisphereLight('#fff4e0', '#4d2b1c', 0.72);
     scene.add(hemi);
 
-    // Overhead 3-shade brass/green canopy pool of bright light
-    [-1.12, 0, 1.12].forEach((lx) => {
-      const spot = new THREE.SpotLight('#fff6e0', 14, 14, Math.PI * 0.46, 0.52, 1.1);
-      spot.position.set(lx, 2.08, 0);
-      spot.target.position.set(lx, 0, 0);
-      if (lx === 0) {
-        spot.castShadow = true;
-        spot.shadow.mapSize.set(1024, 1024);
-        spot.shadow.bias = -0.0005;
-      }
-      scene.add(spot);
-      scene.add(spot.target);
-    });
+    // Overhead canopy pool of bright warm light (single crisp shadow caster for smooth 60fps)
+    const canopySpot = new THREE.SpotLight('#fff6e0', 22, 16, Math.PI * 0.54, 0.52, 0.95);
+    canopySpot.position.set(0, 2.35, 0);
+    canopySpot.target.position.set(0, 0, 0);
+    canopySpot.castShadow = true;
+    canopySpot.shadow.mapSize.set(1024, 1024);
+    canopySpot.shadow.bias = -0.0005;
+    scene.add(canopySpot);
+    scene.add(canopySpot.target);
 
-    // Warm wall sconce lights so the room walls, carpet, and wood paneling glow warmly
+    // Warm wall sconce fixtures (visual glowing bulbs + brass backplates)
     const sconcePositions: Array<[number, number, number]> = [
       [-2.2, 1.65, -3.55],
       [2.2, 1.65, -3.55],
@@ -450,11 +446,14 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       const backplate = new THREE.Mesh(new THREE.CylinderGeometry(0.09, 0.09, 0.03, 14), brassMat);
       backplate.position.set(sx, sy - 0.08, sz);
       scene.add(backplate);
-
-      const pt = new THREE.PointLight('#ffcf86', 4.5, 9, 1.5);
-      pt.position.set(sx, sy, sz);
-      scene.add(pt);
     });
+    // Two balanced warm ambient room fill lights (fast 60fps on mobile + desktop)
+    const warmFillNorth = new THREE.PointLight('#ffd28a', 10, 14, 1.3);
+    warmFillNorth.position.set(0, 1.9, -2.6);
+    scene.add(warmFillNorth);
+    const warmFillSouth = new THREE.PointLight('#ffd28a', 10, 14, 1.3);
+    warmFillSouth.position.set(0, 1.9, 2.6);
+    scene.add(warmFillSouth);
 
     // --- ROOM ARCHITECTURE ---
     const roomW = 9.8;
@@ -722,7 +721,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     scene.add(chalk);
 
     // --- PHOTOREALISTIC BALLS + REAL SPIN ROTATION + SOFT CONTACT SHADOWS ---
-    const ballGeo = new THREE.SphereGeometry(BALL_RADIUS, 36, 28);
+    const ballGeo = new THREE.SphereGeometry(BALL_RADIUS, 28, 20);
     const shadowTex = createSoftShadowTexture();
     const shadowGeo = new THREE.PlaneGeometry(BALL_RADIUS * 2.55, BALL_RADIUS * 2.55);
     const shadowMat = new THREE.MeshBasicMaterial({

@@ -149,7 +149,7 @@ export const CuePowerControl: React.FC<CuePowerControlProps> = ({
         {/* Instruction hint when idle */}
         {!pulling && !disabled && (
           <div className="absolute bottom-3 inset-x-0 text-center pointer-events-none">
-            <span className="text-[9px] font-bold uppercase tracking-[0.12em] text-[#fff1c2]/90 drop-shadow bg-black/55 px-2 py-0.5 rounded-full">
+            <span className="text-[8.5px] font-bold uppercase tracking-[0.08em] text-[#fff1c2]/95 drop-shadow bg-black/60 px-2 py-0.5 rounded-full whitespace-nowrap">
               Pull Cue
             </span>
           </div>
