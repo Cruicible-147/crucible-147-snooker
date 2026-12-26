@@ -4,6 +4,7 @@ import {
   BALL_HEX,
   BALL_RADIUS,
   BAULK_X,
+  CORNER_GAP,
   CORNER_POCKET_RADIUS,
   CUSHION_HEIGHT,
   CUSHION_SEGMENTS,
@@ -12,6 +13,7 @@ import {
   FRAME_HEIGHT,
   FRAME_WIDTH,
   JAW_KNUCKLE_RADIUS,
+  MIDDLE_GAP,
   MIDDLE_POCKET_RADIUS,
   POCKETS,
   SPOTS,
@@ -588,10 +590,41 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       envMapIntensity: 0.2,
     });
 
-    // Baize playing surface (matte wool nap so aiming guidelines pop sharply!)
+    // Baize playing surface with 6 REAL OPEN POCKET HOLES cut cleanly via THREE.Shape!
+    // Outer margin stays tucked inside the mahogany frame so all 6 holes are strictly interior (zero earcut issues).
     const baizeTex = createBaizeTexture();
+    baizeTex.wrapS = THREE.ClampToEdgeWrapping;
+    baizeTex.wrapT = THREE.ClampToEdgeWrapping;
+
+    const margin = 0.14;
+    const baizeShape = new THREE.Shape();
+    baizeShape.moveTo(-TABLE_HALF_LEN - margin, -TABLE_HALF_WID - margin);
+    baizeShape.lineTo(TABLE_HALF_LEN + margin, -TABLE_HALF_WID - margin);
+    baizeShape.lineTo(TABLE_HALF_LEN + margin, TABLE_HALF_WID + margin);
+    baizeShape.lineTo(-TABLE_HALF_LEN - margin, TABLE_HALF_WID + margin);
+    baizeShape.closePath();
+
+    POCKETS.forEach((p) => {
+      const r = (p.isMiddle ? MIDDLE_POCKET_RADIUS : CORNER_POCKET_RADIUS) * 1.06;
+      const hole = new THREE.Path();
+      // Shape XY maps to world (x, -z) when rotated -PI/2 around X
+      hole.absarc(p.x, -p.z, r, 0, Math.PI * 2, true);
+      baizeShape.holes.push(hole);
+    });
+
+    const baizeGeo = new THREE.ShapeGeometry(baizeShape, 24);
+    const bPos = baizeGeo.attributes.position;
+    const bUvs = new Float32Array(bPos.count * 2);
+    for (let i = 0; i < bPos.count; i++) {
+      const sx = bPos.getX(i);
+      const sy = bPos.getY(i);
+      bUvs[i * 2] = (sx + TABLE_HALF_LEN) / TABLE_LENGTH;
+      bUvs[i * 2 + 1] = (sy + TABLE_HALF_WID) / TABLE_WIDTH;
+    }
+    baizeGeo.setAttribute('uv', new THREE.BufferAttribute(bUvs, 2));
+
     const tablePlane = new THREE.Mesh(
-      new THREE.PlaneGeometry(TABLE_LENGTH + 0.04, TABLE_WIDTH + 0.04),
+      baizeGeo,
       new THREE.MeshStandardMaterial({
         map: baizeTex,
         roughness: 0.96,
@@ -642,16 +675,26 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       return m;
     };
 
-    // Outer mahogany top rails
-    const longFrameLen = TABLE_LENGTH + FRAME_WIDTH * 2 + 0.05;
-    const shortFrameLen = TABLE_WIDTH + CUSHION_WIDTH * 2 + 0.04;
-    addBox(longFrameLen, FRAME_HEIGHT, FRAME_WIDTH, 0, FRAME_HEIGHT * 0.5 - 0.01, -TABLE_HALF_WID - CUSHION_WIDTH - FRAME_WIDTH * 0.5, woodMat);
-    addBox(longFrameLen, FRAME_HEIGHT, FRAME_WIDTH, 0, FRAME_HEIGHT * 0.5 - 0.01, TABLE_HALF_WID + CUSHION_WIDTH + FRAME_WIDTH * 0.5, woodMat);
-    addBox(FRAME_WIDTH, FRAME_HEIGHT, shortFrameLen, -TABLE_HALF_LEN - CUSHION_WIDTH - FRAME_WIDTH * 0.5, FRAME_HEIGHT * 0.5 - 0.01, 0, woodMat);
-    addBox(FRAME_WIDTH, FRAME_HEIGHT, shortFrameLen, TABLE_HALF_LEN + CUSHION_WIDTH + FRAME_WIDTH * 0.5, FRAME_HEIGHT * 0.5 - 0.01, 0, woodMat);
+    // Split outer mahogany top rails cleanly around EVERY corner & middle pocket hole!
+    const longRailZ = TABLE_HALF_WID + CUSHION_WIDTH + FRAME_WIDTH * 0.5;
+    const shortRailX = TABLE_HALF_LEN + CUSHION_WIDTH + FRAME_WIDTH * 0.5;
+    const railStart = MIDDLE_GAP + 0.022;
+    const railEnd = TABLE_HALF_LEN - CORNER_GAP + 0.015;
+    const halfRailLen = railEnd - railStart;
+    const halfRailMidX = (railStart + railEnd) * 0.5;
+    [-1, 1].forEach((side) => {
+      addBox(halfRailLen, FRAME_HEIGHT, FRAME_WIDTH, -halfRailMidX, FRAME_HEIGHT * 0.5 - 0.01, side * longRailZ, woodMat);
+      addBox(halfRailLen, FRAME_HEIGHT, FRAME_WIDTH, halfRailMidX, FRAME_HEIGHT * 0.5 - 0.01, side * longRailZ, woodMat);
+    });
+    const endRailLen = TABLE_WIDTH - CORNER_GAP * 2 + 0.028;
+    [-1, 1].forEach((side) => {
+      addBox(FRAME_WIDTH, FRAME_HEIGHT, endRailLen, side * shortRailX, FRAME_HEIGHT * 0.5 - 0.01, 0, woodMat);
+    });
 
-    // Table slate apron skirt
-    addBox(TABLE_LENGTH + FRAME_WIDTH * 1.7, 0.24, TABLE_WIDTH + FRAME_WIDTH * 1.7, 0, -0.13, 0, woodMat);
+    // Lower table slate apron skirt beneath pocket holes so every pocket reads deep & truly open!
+    addBox(TABLE_LENGTH + FRAME_WIDTH * 1.4, 0.16, TABLE_WIDTH + FRAME_WIDTH * 1.4, 0, -0.22, 0, woodMat);
+    // Solid dark slate underside backing plate inside the pocket perimeter (just below pocket depth)
+    addBox(TABLE_LENGTH + 0.02, 0.04, TABLE_WIDTH + 0.02, 0, -0.17, 0, new THREE.MeshStandardMaterial({ color: '#14110f', roughness: 0.9 }));
 
     // 8 Turned Mahogany Table Legs grounded cleanly on carpet
     const legH = TABLE_HEIGHT - 0.22;
@@ -697,13 +740,24 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       });
     });
 
-    // Authentic tournament snooker pockets (no ugly floating gold rings!)
-    // Deep matte black drop wells + flush outer dark-leather lips + hanging cord nets
-    const wellMat = new THREE.MeshBasicMaterial({ color: '#050505' });
+    // Authentic open tournament snooker pocket holes (deep drop shafts + subtle rim bevel + flush leather lips)
+    const shaftWallMat = new THREE.MeshStandardMaterial({
+      color: '#100c0b',
+      roughness: 0.92,
+      metalness: 0.0,
+      side: THREE.BackSide,
+    });
+    const holeFloorMat = new THREE.MeshBasicMaterial({ color: '#030303' });
+    const slateLipMat = new THREE.MeshStandardMaterial({
+      color: '#0e1310',
+      roughness: 0.85,
+      metalness: 0.05,
+    });
     const leatherRimMat = new THREE.MeshStandardMaterial({
       color: '#1e1410',
       roughness: 0.72,
       metalness: 0.06,
+      side: THREE.DoubleSide,
     });
     const leatherNetMat = new THREE.MeshStandardMaterial({
       color: '#2c1c14',
@@ -717,39 +771,54 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     });
 
     POCKETS.forEach((p) => {
-      const r = p.isMiddle ? MIDDLE_POCKET_RADIUS : CORNER_POCKET_RADIUS;
+      const r = (p.isMiddle ? MIDDLE_POCKET_RADIUS : CORNER_POCKET_RADIUS) * 1.06;
 
-      // Deep dark recessed pocket bowl slightly below playing bed
-      const well = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.98, r * 0.76, 0.14, 24), wellMat);
-      well.position.set(p.x, -0.072, p.z);
-      scene.add(well);
+      // Open cylindrical inner wall so you actually see deep down INTO the pocket hole!
+      const shaft = new THREE.Mesh(
+        new THREE.CylinderGeometry(r, r * 0.88, 0.16, 26, 1, true),
+        shaftWallMat
+      );
+      shaft.position.set(p.x, -0.078, p.z);
+      scene.add(shaft);
 
-      // Flush dark leather half-arc backing lip around the OUTSIDE of the pocket only
+      // Pitch-dark bottom floor deep inside the hole
+      const floor = new THREE.Mesh(new THREE.CircleGeometry(r * 0.92, 24), holeFloorMat);
+      floor.rotation.x = -Math.PI / 2;
+      floor.position.set(p.x, -0.155, p.z);
+      scene.add(floor);
+
+      // Crisp subtle beveled dark cutout rim right where the baize drops into the hole
+      const lipRing = new THREE.Mesh(new THREE.RingGeometry(r * 0.96, r * 1.12, 28), slateLipMat);
+      lipRing.rotation.x = -Math.PI / 2;
+      lipRing.position.set(p.x, 0.0022, p.z);
+      scene.add(lipRing);
+
+      // Flush dark leather half-arc backing wall around the OUTSIDE of the pocket opening
       const outwardAngle = p.isMiddle
         ? p.z < 0 ? -Math.PI / 2 : Math.PI / 2
         : Math.atan2(p.z, p.x);
 
       const leatherArc = new THREE.Mesh(
-        new THREE.CylinderGeometry(r * 1.18, r * 1.12, FRAME_HEIGHT - 0.008, 20, 1, true, -Math.PI * 0.52, Math.PI * 1.04),
+        new THREE.CylinderGeometry(r * 1.15, r * 1.08, FRAME_HEIGHT - 0.008, 22, 1, true, -Math.PI * 0.56, Math.PI * 1.12),
         leatherRimMat
       );
       leatherArc.rotation.y = -outwardAngle + Math.PI / 2;
-      leatherArc.position.set(p.x, (FRAME_HEIGHT - 0.008) * 0.5 - 0.014, p.z);
+      leatherArc.position.set(p.x, (FRAME_HEIGHT - 0.008) * 0.5 - 0.012, p.z);
       scene.add(leatherArc);
 
-      // Subtle flat flush antique-bronze cap plate seated right into the wooden rail top
+      // Subtle flat flush antique-bronze cap plate seated right into the wooden frame top around back
       const capPlate = new THREE.Mesh(
-        new THREE.RingGeometry(r * 0.98, r * 1.32, 22, 1, -Math.PI * 0.48, Math.PI * 0.96),
+        new THREE.RingGeometry(r * 0.98, r * 1.38, 24, 1, -Math.PI * 0.54, Math.PI * 1.08),
         antiqueBronzeMat
       );
       capPlate.rotation.x = -Math.PI / 2;
       capPlate.rotation.z = -outwardAngle;
-      capPlate.position.set(p.x, FRAME_HEIGHT - 0.0095, p.z);
+      capPlate.position.set(p.x, FRAME_HEIGHT - 0.009, p.z);
       scene.add(capPlate);
 
       // Soft dark leather/cord pocket net tucked cleanly underneath the apron
       const net = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.84, r * 0.52, 0.18, 16), leatherNetMat);
-      net.position.set(p.x, -0.17, p.z);
+      net.position.set(p.x, -0.22, p.z);
       scene.add(net);
     });
 
@@ -789,11 +858,12 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
 
     const ballMeshes = new Map<string, THREE.Mesh>();
     const shadowMeshes = new Map<string, THREE.Mesh>();
+    const pottedAnimStart = new Map<string, number>();
     const tmpAxis = new THREE.Vector3();
     const tmpQuat = new THREE.Quaternion();
     let prevBallTime = performance.now();
 
-    const syncBallMeshes = (balls: BallState[], dtSec: number) => {
+    const syncBallMeshes = (balls: BallState[], dtSec: number, nowMs: number) => {
       balls.forEach((b) => {
         let mesh = ballMeshes.get(b.id);
         let shadow = shadowMeshes.get(b.id);
@@ -820,23 +890,44 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
           shadowMeshes.set(b.id, shadow);
         }
 
-        mesh.visible = !b.potted;
-        shadow.visible = !b.potted;
-        if (!b.potted) {
-          mesh.position.set(b.x, b.y + BALL_RADIUS, b.z);
-
-          // Rotate the 3D ball quaternion by its real angular velocity (wx, wy, wz)!
-          const wMag = Math.hypot(b.wx, b.wy, b.wz);
-          if (wMag > 0.05 && dtSec > 0) {
-            tmpAxis.set(b.wx / wMag, b.wy / wMag, b.wz / wMag);
-            tmpQuat.setFromAxisAngle(tmpAxis, Math.min(0.8, wMag * dtSec));
-            mesh.quaternion.premultiply(tmpQuat);
+        if (b.potted) {
+          shadow.visible = false;
+          if (!pottedAnimStart.has(b.id)) pottedAnimStart.set(b.id, nowMs);
+          const elapsed = nowMs - pottedAnimStart.get(b.id)!;
+          if (elapsed < 260 && b.pocketId) {
+            const p = POCKETS.find((pk) => pk.id === b.pocketId);
+            if (p) {
+              const t = Math.min(1, elapsed / 260);
+              const easeIn = t * t;
+              mesh.visible = true;
+              mesh.position.set(
+                b.x + (p.x - b.x) * t,
+                BALL_RADIUS - easeIn * 0.16,
+                b.z + (p.z - b.z) * t
+              );
+              return;
+            }
           }
-
-          shadow.position.set(b.x, 0.0015, b.z);
-          const scale = Math.max(0.5, 1 - b.y * 1.9);
-          shadow.scale.setScalar(scale);
+          mesh.visible = false;
+          return;
         }
+
+        pottedAnimStart.delete(b.id);
+        mesh.visible = true;
+        shadow.visible = true;
+        mesh.position.set(b.x, b.y + BALL_RADIUS, b.z);
+
+        // Rotate the 3D ball quaternion by its real angular velocity (wx, wy, wz)!
+        const wMag = Math.hypot(b.wx, b.wy, b.wz);
+        if (wMag > 0.05 && dtSec > 0) {
+          tmpAxis.set(b.wx / wMag, b.wy / wMag, b.wz / wMag);
+          tmpQuat.setFromAxisAngle(tmpAxis, Math.min(0.8, wMag * dtSec));
+          mesh.quaternion.premultiply(tmpQuat);
+        }
+
+        shadow.position.set(b.x, 0.0015, b.z);
+        const scale = Math.max(0.5, 1 - b.y * 1.9);
+        shadow.scale.setScalar(scale);
       });
     };
 
@@ -1044,6 +1135,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     let trackedObjId: string | null = null;
     const trackedLastPos = new THREE.Vector3(0, 0, 0);
     const trackedVelDir = new THREE.Vector3(1, 0, 0);
+    const cueTrackDir = new THREE.Vector3(1, 0, 0);
     let lastTapTime = 0;
     let labelClearTimer: number | null = null;
 
@@ -1173,7 +1265,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       prevBallTime = now;
 
       const balls = ballsRef.current;
-      syncBallMeshes(balls, dtSec);
+      syncBallMeshes(balls, dtSec, now);
 
       const {
         shotInput: sIn,
@@ -1302,6 +1394,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       if (simNow && !wasSimulating) {
         trackedObjId = null;
         trackedVelDir.set(Math.cos(sIn.aimAngle), 0, Math.sin(sIn.aimAngle));
+        cueTrackDir.set(Math.cos(sIn.aimAngle), 0, Math.sin(sIn.aimAngle));
       }
       wasSimulating = simNow;
 
@@ -1311,7 +1404,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         viewTilt = 0;
       }
 
-      // --- CAMERA FRAMING (Matches Snooker Stars live TV sight-line + object-ball shot follow!) ---
+      // --- CAMERA FRAMING (Matches Snooker Stars live TV sight-line + object-ball -> cue-ball follow!) ---
       let camLerpPos = 0.14;
       let camLerpLook = 0.18;
 
@@ -1349,15 +1442,13 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
           desiredLook.set(0.35, 0.02, 0);
           camLerpPos = 0.055;
           camLerpLook = 0.08;
-        } else if (trackedBall) {
-          if (!trackedBall.potted) {
-            trackedLastPos.set(trackedBall.x, 0.02, trackedBall.z);
-            const sp = Math.hypot(trackedBall.vx, trackedBall.vz);
-            if (sp > 0.06) {
-              trackedVelDir.set(trackedBall.vx / sp, 0, trackedBall.vz / sp);
-            }
+        } else if (trackedBall && !trackedBall.potted) {
+          // Object ball is rolling on the table -> track its path toward the pocket!
+          trackedLastPos.set(trackedBall.x, 0.02, trackedBall.z);
+          const sp = Math.hypot(trackedBall.vx, trackedBall.vz);
+          if (sp > 0.06) {
+            trackedVelDir.set(trackedBall.vx / sp, 0, trackedBall.vz / sp);
           }
-          // Ride smoothly behind & slightly above the object ball path watching it head for the pocket!
           desiredPos.set(
             trackedLastPos.x - trackedVelDir.x * 1.48,
             0.88,
@@ -1371,13 +1462,25 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
           camLerpPos = 0.075;
           camLerpLook = 0.11;
         } else if (cue && !cue.potted) {
-          // Before contact: smoothly watch the cue ball travel down the shot line
-          const dirX = Math.cos(sIn.aimAngle);
-          const dirZ = Math.sin(sIn.aimAngle);
-          desiredPos.set(cue.x - dirX * 1.55, 0.72, cue.z - dirZ * 1.55);
-          desiredLook.set(cue.x + dirX * 0.75, 0.02, cue.z + dirZ * 0.75);
-          camLerpPos = 0.09;
-          camLerpLook = 0.12;
+          // Either before contact OR immediately after the object ball drops into the pocket ->
+          // smoothly follow the cue ball as it finishes its positional roll!
+          const cSpd = Math.hypot(cue.vx, cue.vz);
+          if (cSpd > 0.06) {
+            cueTrackDir.set(cue.vx / cSpd, 0, cue.vz / cSpd);
+          }
+          const isPostPot = Boolean(trackedBall && trackedBall.potted);
+          desiredPos.set(
+            cue.x - cueTrackDir.x * (isPostPot ? 1.46 : 1.55),
+            isPostPot ? 0.84 : 0.72,
+            cue.z - cueTrackDir.z * (isPostPot ? 1.46 : 1.55)
+          );
+          desiredLook.set(
+            cue.x + cueTrackDir.x * (isPostPot ? 0.45 : 0.75),
+            0.02,
+            cue.z + cueTrackDir.z * (isPostPot ? 0.45 : 0.75)
+          );
+          camLerpPos = isPostPot ? 0.075 : 0.09;
+          camLerpLook = isPostPot ? 0.105 : 0.12;
         } else {
           desiredPos.set(-2.4, 1.55, 1.2);
           desiredLook.set(0.2, 0.02, 0);

@@ -168,8 +168,8 @@ export function applyCueStrike(cue: BallState, shot: ShotInput): void {
   // Base rolling angular speed tied to v0 (never unscaled speed!)
   const baseRoll = v0 / BALL_RADIUS;
 
-  // Vertical tip offset: +1 = smooth follow (~1.18x natural roll), 0 = center/stun, -1 = controlled screw (~-1.22x)
-  const fwdSpinFactor = shot.spinY >= 0 ? 1.18 : 1.24;
+  // Vertical tip offset: +1 = smooth follow (~1.06x natural roll, zero rocket acceleration), 0 = center/stun, -1 = controlled screw (~-1.24x)
+  const fwdSpinFactor = shot.spinY >= 0 ? 1.06 : 1.24;
   const fwdSpin = Math.max(-MAX_SPIN_RAD_S, Math.min(MAX_SPIN_RAD_S, shot.spinY * fwdSpinFactor * baseRoll * (0.55 + 0.45 * cosE)));
 
   // Horizontal side English capped at realistic human ceiling
@@ -291,10 +291,20 @@ function resolveCushionCollisions(
         const vn = b.vx * nx + b.vz * nz;
         if (vn < 0) {
           const impact = -vn;
+          const preSpeed = Math.hypot(b.vx, b.vz);
           maxImpact = Math.max(maxImpact, impact);
-          b.vx -= (1 + CUSHION_RESTITUTION * 0.92) * vn * nx;
-          b.vz -= (1 + CUSHION_RESTITUTION * 0.92) * vn * nz;
-          b.wy *= 0.7;
+          let outVx = b.vx - (1 + CUSHION_RESTITUTION * 0.90) * vn * nx;
+          let outVz = b.vz - (1 + CUSHION_RESTITUTION * 0.90) * vn * nz;
+          const postSpeed = Math.hypot(outVx, outVz);
+          const maxPost = preSpeed * 0.86;
+          if (postSpeed > maxPost && postSpeed > 1e-6) {
+            const s = maxPost / postSpeed;
+            outVx *= s;
+            outVz *= s;
+          }
+          b.vx = outVx;
+          b.vz = outVz;
+          b.wy *= 0.65;
           collided = true;
         }
       }
