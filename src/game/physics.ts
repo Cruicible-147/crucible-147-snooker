@@ -293,10 +293,12 @@ function resolveCushionCollisions(
           const impact = -vn;
           const preSpeed = Math.hypot(b.vx, b.vz);
           maxImpact = Math.max(maxImpact, impact);
-          let outVx = b.vx - (1 + CUSHION_RESTITUTION * 0.90) * vn * nx;
-          let outVz = b.vz - (1 + CUSHION_RESTITUTION * 0.90) * vn * nz;
+          // Real leather-wrapped pocket jaws absorb speed so firm shots don't rocket 3m back out
+          const jawRestitution = 0.34;
+          let outVx = b.vx - (1 + jawRestitution) * vn * nx;
+          let outVz = b.vz - (1 + jawRestitution) * vn * nz;
           const postSpeed = Math.hypot(outVx, outVz);
-          const maxPost = preSpeed * 0.86;
+          const maxPost = preSpeed * 0.52;
           if (postSpeed > maxPost && postSpeed > 1e-6) {
             const s = maxPost / postSpeed;
             outVx *= s;
@@ -304,7 +306,7 @@ function resolveCushionCollisions(
           }
           b.vx = outVx;
           b.vz = outVz;
-          b.wy *= 0.65;
+          b.wy *= 0.55;
           collided = true;
         }
       }
@@ -585,11 +587,11 @@ export function stepPhysics(
     b.vx += impulse * nx;
     b.vz += impulse * nz;
 
-    // Tangent throw from relative velocity & side spin
+    // Tangent throw from relative velocity & subtle side-spin gear (stays consistent across all powers)
     const tx = -nz;
     const tz = nx;
     const velAlongTangent = rvx * tx + rvz * tz;
-    const throwImpulse = velAlongTangent * BALL_FRICTION_THROW + (a.wy - b.wy) * BALL_RADIUS * 0.014;
+    const throwImpulse = velAlongTangent * BALL_FRICTION_THROW + (a.wy - b.wy) * BALL_RADIUS * 0.005;
     a.vx -= throwImpulse * tx;
     a.vz -= throwImpulse * tz;
     b.vx += throwImpulse * tx;

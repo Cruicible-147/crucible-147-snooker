@@ -115,6 +115,8 @@ export function getPointsRemaining(frame: FrameState): number {
   // If currently on a colour after potting a red, add 7 extra points potential
   if (frame.targetPhase === 'COLOR') {
     total += 7;
+  } else if (frame.freeBallActive) {
+    total += reds > 0 ? 8 : BALL_VALUES[getExpectedClearanceColor(frame)];
   }
   return total;
 }
@@ -166,6 +168,53 @@ export function respotColor(balls: BallState[], color: Exclude<BallColorName, 'c
   }
 }
 
+/**
+ * Finds a legal non-overlapping position inside the D-zone when restoring the cue ball after an in-off.
+ */
+export function placeCueBallSafelyInD(balls: BallState[], cue: BallState): void {
+  const candidates: Array<{ x: number; z: number }> = [
+    { x: SPOTS.brown.x - 0.14, z: 0 },
+    { x: SPOTS.brown.x - 0.14, z: -0.09 },
+    { x: SPOTS.brown.x - 0.14, z: 0.09 },
+    { x: SPOTS.brown.x - 0.22, z: 0 },
+    { x: SPOTS.brown.x - 0.08, z: -0.14 },
+    { x: SPOTS.brown.x - 0.08, z: 0.14 },
+    { x: SPOTS.brown.x - 0.20, z: -0.14 },
+    { x: SPOTS.brown.x - 0.20, z: 0.14 },
+  ];
+  for (let gx = 0; gx <= 4; gx++) {
+    const x = SPOTS.brown.x - gx * 0.055;
+    for (let gz = -4; gz <= 4; gz++) {
+      const z = gz * 0.055;
+      if ((x - SPOTS.brown.x) * (x - SPOTS.brown.x) + z * z <= 0.26 * 0.26) {
+        candidates.push({ x, z });
+      }
+    }
+  }
+
+  for (const c of candidates) {
+    if (!hasOverlap(balls, c.x, c.z, cue.id)) {
+      cue.x = c.x;
+      cue.y = 0;
+      cue.z = c.z;
+      cue.vx = 0;
+      cue.vy = 0;
+      cue.vz = 0;
+      cue.wx = 0;
+      cue.wy = 0;
+      cue.wz = 0;
+      cue.potted = false;
+      cue.pocketId = null;
+      return;
+    }
+  }
+  cue.x = SPOTS.brown.x - 0.14;
+  cue.y = 0;
+  cue.z = 0;
+  cue.potted = false;
+  cue.pocketId = null;
+}
+
 function isLineBlocked(balls: BallState[], x1: number, z1: number, x2: number, z2: number, ignoreIds: Set<string>): boolean {
   const dx = x2 - x1;
   const dz = z2 - z1;
@@ -186,6 +235,10 @@ function isLineBlocked(balls: BallState[], x1: number, z1: number, x2: number, z
   return false;
 }
 
+/**
+ * Official WPBSA snooker check: player is snookered only if NO straight line reaches
+ * either edge or the center of any legal ball-on.
+ */
 export function isPlayerSnookered(frame: FrameState): boolean {
   const cue = frame.balls.find((b) => b.color === 'cue');
   if (!cue || cue.potted) return false;
@@ -195,14 +248,33 @@ export function isPlayerSnookered(frame: FrameState): boolean {
 
   for (const t of targets) {
     const ignore = new Set([cue.id, t.id]);
-    if (!isLineBlocked(frame.balls, cue.x, cue.z, t.x, t.z, ignore)) {
-      return false;
+    const dx = t.x - cue.x;
+    const dz = t.z - cue.z;
+    const dist = Math.hypot(dx, dz) || 1;
+    const px = -dz / dist;
+    const pz = dx / dist;
+    // Check center, left-edge grazing, and right-edge grazing (cue center passes at up to ±BALL_DIAMETER from target center!)
+    for (const frac of [0, -0.92, 0.92]) {
+      const tx = t.x + px * BALL_DIAMETER * frac;
+      const tz = t.z + pz * BALL_DIAMETER * frac;
+      if (!isLineBlocked(frame.balls, cue.x, cue.z, tx, tz, ignore)) {
+        return false;
+      }
     }
   }
   return true;
 }
 
-function checkFrameEnd(frame: FrameState): boolean {
+function advanceClearanceIndex(frame: FrameState): void {
+  while (
+    frame.clearanceIndex < COLOR_ORDER.length &&
+    frame.balls.find((b) => b.color === COLOR_ORDER[frame.clearanceIndex])?.potted
+  ) {
+    frame.clearanceIndex++;
+  }
+}
+
+function checkFrameEnd(frame: FrameState, nextStarter: 0 | 1): boolean {
   const redsLeft = getRedsRemaining(frame.balls);
   const colorsLeft = frame.balls.filter((b) => !b.potted && b.color !== 'cue' && b.color !== 'red');
   if (redsLeft === 0 && colorsLeft.length === 0) {
@@ -219,8 +291,11 @@ function checkFrameEnd(frame: FrameState): boolean {
     } else {
       // Official Re-spotted Black on a tie!
       frame.respottedBlackMode = true;
+      frame.currentPlayer = nextStarter;
       respotColor(frame.balls, 'black');
-      frame.phase = 'BALL_IN_HAND';
+      const cue = frame.balls.find((b) => b.color === 'cue');
+      if (cue) placeCueBallSafelyInD(frame.balls, cue);
+      frame.phase = frame.mode === 'BOT' && nextStarter === 1 ? 'BOT_THINKING' : 'BALL_IN_HAND';
       frame.bannerMessage = 'Scores tied! Re-spotted Black — cue ball in the D';
       return false;
     }
@@ -229,7 +304,7 @@ function checkFrameEnd(frame: FrameState): boolean {
 }
 
 /**
- * Evaluates a completed shot under full British Snooker rules.
+ * Evaluates a completed shot under full official British Snooker rules.
  */
 export function resolveShot(prevFrame: FrameState, summary: ShotSummary): FrameState {
   const frame: FrameState = {
@@ -245,15 +320,15 @@ export function resolveShot(prevFrame: FrameState, summary: ShotSummary): FrameS
   const opp: 0 | 1 = p === 0 ? 1 : 0;
   const legalColors = getLegalTargetColors(frame);
   const redsLeftBefore = prevFrame.balls.filter((b) => !b.potted && b.color === 'red').length;
+  const pointsBefore = getPointsRemaining(prevFrame);
+  const snookersRequiredBefore = Math.abs(prevFrame.scores[0] - prevFrame.scores[1]) > pointsBefore;
+  const clearanceColorBefore = getExpectedClearanceColor(prevFrame);
 
   // Free Practice Mode: never penalize, just score & respot cue/colors cleanly
   if (frame.mode === 'PRACTICE') {
     const cue = frame.balls.find((b) => b.color === 'cue');
     if (summary.cuePotted && cue) {
-      cue.potted = false;
-      cue.pocketId = null;
-      cue.x = SPOTS.brown.x - 0.14;
-      cue.z = 0;
+      placeCueBallSafelyInD(frame.balls, cue);
       frame.bannerMessage = 'Cue ball returned to D-zone';
       frame.phase = 'BALL_IN_HAND';
     } else if (summary.potted.length > 0) {
@@ -280,10 +355,10 @@ export function resolveShot(prevFrame: FrameState, summary: ShotSummary): FrameS
   // --- Official British Snooker Foul Evaluation ---
   let foulReason: string | null = null;
   let penaltyBase = 4;
-  let isMiss = false;
+  let failedToHitOn = false;
 
   const bumpPenalty = (color: BallColorName | null) => {
-    if (!color) return;
+    if (!color || color === 'cue') return;
     penaltyBase = Math.max(penaltyBase, BALL_VALUES[color]);
   };
 
@@ -294,30 +369,59 @@ export function resolveShot(prevFrame: FrameState, summary: ShotSummary): FrameS
 
   if (summary.firstHitColor === null) {
     foulReason = foulReason ?? 'Foul and a miss — failed to hit a ball on';
-    isMiss = true;
-    bumpPenalty(legalColors[0]);
+    failedToHitOn = true;
+    if (frame.targetPhase === 'COLOR_CLEARANCE' || frame.respottedBlackMode) {
+      bumpPenalty(clearanceColorBefore);
+    }
   } else if (!legalColors.includes(summary.firstHitColor)) {
     foulReason = foulReason ?? `Hit ${BALL_LABELS[summary.firstHitColor]} first (not ball on)`;
-    isMiss = true;
+    failedToHitOn = true;
     bumpPenalty(summary.firstHitColor);
-    bumpPenalty(legalColors[0]);
+    if (frame.targetPhase === 'COLOR_CLEARANCE' || frame.respottedBlackMode) {
+      bumpPenalty(clearanceColorBefore);
+    }
   }
 
-  // Check potted balls legality
+  // Check potted balls legality (including nominated colour & free ball rules!)
   const pottedNonCue = summary.potted.filter((c) => c !== 'cue');
-  if (pottedNonCue.length > 0 && !foulReason) {
-    const firstLegalPot = legalColors.includes(pottedNonCue[0]);
-    if (!firstLegalPot) {
-      foulReason = `Potted ${BALL_LABELS[pottedNonCue[0]]} when not on`;
-      bumpPenalty(pottedNonCue[0]);
-    } else {
-      // Check if multiple wrong colors potted
-      const illegalPots = pottedNonCue.filter((c) => {
-        if (frame.targetPhase === 'RED' && !frame.freeBallActive) return c !== 'red';
-        return !legalColors.includes(c);
-      });
+  if (pottedNonCue.length > 0) {
+    if (foulReason) {
+      // Any illegal potted ball can raise the penalty up to its value (max 7)
+      pottedNonCue.forEach(bumpPenalty);
+    } else if (prevFrame.respottedBlackMode) {
+      if (pottedNonCue.some((c) => c !== 'black')) {
+        foulReason = `Potted illegal ball on re-spotted Black`;
+        pottedNonCue.forEach(bumpPenalty);
+      }
+    } else if (prevFrame.freeBallActive) {
+      const nominated = summary.firstHitColor!;
+      const trueBallOn: BallColorName = redsLeftBefore > 0 ? 'red' : clearanceColorBefore;
+      const illegalPots = pottedNonCue.filter((c) => c !== nominated && c !== trueBallOn);
       if (illegalPots.length > 0) {
-        foulReason = `Potted illegal ball (${BALL_LABELS[illegalPots[0]]})`;
+        foulReason = `Potted ${BALL_LABELS[illegalPots[0]]} (not nominated free ball or ball on)`;
+        bumpPenalty(nominated);
+        illegalPots.forEach(bumpPenalty);
+      }
+    } else if (prevFrame.targetPhase === 'RED') {
+      const illegalPots = pottedNonCue.filter((c) => c !== 'red');
+      if (illegalPots.length > 0) {
+        foulReason = `Potted ${BALL_LABELS[illegalPots[0]]} when on a Red`;
+        illegalPots.forEach(bumpPenalty);
+      }
+    } else if (prevFrame.targetPhase === 'COLOR') {
+      // First colour struck is the effective nominated colour for this shot
+      const nominated = prevFrame.nominatedColor ?? summary.firstHitColor!;
+      const illegalPots = pottedNonCue.filter((c) => c !== nominated);
+      if (illegalPots.length > 0) {
+        foulReason = `Potted ${BALL_LABELS[illegalPots[0]]} instead of nominated ${BALL_LABELS[nominated]}`;
+        bumpPenalty(nominated);
+        illegalPots.forEach(bumpPenalty);
+      }
+    } else if (prevFrame.targetPhase === 'COLOR_CLEARANCE') {
+      const illegalPots = pottedNonCue.filter((c) => c !== clearanceColorBefore);
+      if (illegalPots.length > 0) {
+        foulReason = `Potted ${BALL_LABELS[illegalPots[0]]} when ${BALL_LABELS[clearanceColorBefore]} is on`;
+        bumpPenalty(clearanceColorBefore);
         illegalPots.forEach(bumpPenalty);
       }
     }
@@ -330,42 +434,60 @@ export function resolveShot(prevFrame: FrameState, summary: ShotSummary): FrameS
     frame.freeBallActive = false;
     frame.nominatedColor = null;
 
-    if (isMiss) {
-      frame.consecutiveMisses += 1;
-    } else {
-      frame.consecutiveMisses = 0;
-    }
-
-    // Respot any potted colours (reds always stay potted)
+    // Respot any potted colours (reds always stay potted in British snooker!)
     for (const c of pottedNonCue) {
       if (c !== 'red') {
         respotColor(frame.balls, c);
       }
     }
 
-    // If cue ball potted, restore it to D-zone
+    // If cue ball potted, restore it safely to an unoccupied spot inside the D-zone
     const cue = frame.balls.find((b) => b.color === 'cue');
     if (summary.cuePotted && cue) {
-      cue.potted = false;
-      cue.pocketId = null;
-      cue.x = SPOTS.brown.x - 0.14;
-      cue.z = 0;
+      placeCueBallSafelyInD(frame.balls, cue);
+    }
+
+    // Update target phase if last red was accidentally potted during foul
+    if (getRedsRemaining(frame.balls) === 0 && frame.targetPhase === 'RED') {
+      frame.targetPhase = 'COLOR_CLEARANCE';
+      frame.clearanceIndex = 0;
+      advanceClearanceIndex(frame);
+    } else if (frame.targetPhase === 'COLOR') {
+      // After a foul on a colour, opponent resumes on reds (or clearance if no reds left)
+      if (getRedsRemaining(frame.balls) > 0) {
+        frame.targetPhase = 'RED';
+      } else {
+        frame.targetPhase = 'COLOR_CLEARANCE';
+        frame.clearanceIndex = 0;
+        advanceClearanceIndex(frame);
+      }
+    }
+
+    // Official WPBSA miss rule: no miss called on in-off (ball-in-hand) or when snookers are required
+    const pointsAfter = getPointsRemaining(frame);
+    const snookersRequiredAfter = Math.abs(frame.scores[0] - frame.scores[1]) > pointsAfter;
+    const isMiss = failedToHitOn && !summary.cuePotted && !snookersRequiredBefore && !snookersRequiredAfter;
+
+    if (isMiss && !prevFrame.snookered) {
+      frame.consecutiveMisses += 1;
+    } else if (!isMiss) {
+      frame.consecutiveMisses = 0;
     }
 
     // Switch turn to opponent
     frame.currentPlayer = opp;
     const snookeredAfterFoul = !summary.cuePotted && isPlayerSnookered(frame);
+    frame.snookered = snookeredAfterFoul;
 
     const foulInfo: FoulInfo = {
       points: penaltyBase,
       reason: foulReason,
       isMiss,
       missCount: frame.consecutiveMisses,
-      canAskReplay: isMiss && frame.consecutiveMisses < MISS_CAP,
+      canAskReplay: !summary.cuePotted && isMiss && frame.consecutiveMisses < MISS_CAP,
       freeBallAvailable: snookeredAfterFoul,
       byPlayer: p,
     };
-
     frame.lastFoul = foulInfo;
 
     if (frame.respottedBlackMode) {
@@ -376,24 +498,30 @@ export function resolveShot(prevFrame: FrameState, summary: ShotSummary): FrameS
       return frame;
     }
 
-    frame.bannerMessage = `Foul (+${penaltyBase} to ${frame.playerNames[opp]}): ${foulReason}${
-      frame.consecutiveMisses >= MISS_CAP ? ' — 3rd miss cap reached!' : ''
-    }`;
-
-    if (summary.cuePotted) {
-      frame.phase = 'BALL_IN_HAND';
-    } else if (frame.mode === 'BOT' && opp === 1) {
-      // Bot automatically accepts playing from here (with free ball if snookered)
-      if (snookeredAfterFoul) frame.freeBallActive = true;
-      frame.phase = 'BOT_THINKING';
-    } else {
-      frame.phase = 'FOUL_CHOICE';
+    // Official 3-miss rule: 3rd consecutive miss from a non-snookered position awards the frame
+    if (isMiss && !prevFrame.snookered && frame.consecutiveMisses >= MISS_CAP) {
+      frame.winner = opp;
+      frame.phase = 'FRAME_OVER';
+      frame.bannerMessage = `3 consecutive misses by ${frame.playerNames[p]} — ${frame.playerNames[opp]} wins the frame!`;
+      return frame;
     }
 
-    // Update target phase if last red was accidentally potted during foul
-    if (getRedsRemaining(frame.balls) === 0 && frame.targetPhase === 'RED') {
-      frame.targetPhase = 'COLOR_CLEARANCE';
-      frame.clearanceIndex = 0;
+    const missWarning =
+      isMiss && !prevFrame.snookered && frame.consecutiveMisses === MISS_CAP - 1
+        ? ' · Warning: 2nd miss (next awards frame!)'
+        : '';
+    frame.bannerMessage = `Foul (+${penaltyBase} to ${frame.playerNames[opp]}): ${foulReason}${missWarning}`;
+
+    // Never deadlock when the bot receives ball-in-hand or foul choice!
+    if (frame.mode === 'BOT' && opp === 1) {
+      if (snookeredAfterFoul && !summary.cuePotted) {
+        frame.freeBallActive = true;
+      }
+      frame.phase = 'BOT_THINKING';
+    } else if (summary.cuePotted) {
+      frame.phase = 'BALL_IN_HAND';
+    } else {
+      frame.phase = 'FOUL_CHOICE';
     }
     return frame;
   }
@@ -406,69 +534,93 @@ export function resolveShot(prevFrame: FrameState, summary: ShotSummary): FrameS
   if (pottedNonCue.length > 0) {
     let pointsGained = 0;
     if (prevFrame.freeBallActive) {
-      // Free ball scores the value of the ball-on
-      const onValue = redsLeftBefore > 0 ? 1 : BALL_VALUES[getExpectedClearanceColor(prevFrame)];
-      pointsGained = onValue;
-      // Respot the nominated free ball if it was a colour
+      const nominated = summary.firstHitColor!;
+      const trueBallOn: BallColorName = redsLeftBefore > 0 ? 'red' : clearanceColorBefore;
+      const onValue = BALL_VALUES[trueBallOn];
+      let pottedNominatedColour = false;
+      let pottedTrueClearanceBall = false;
+
       for (const c of pottedNonCue) {
-        if (c !== 'red') respotColor(frame.balls, c);
+        pointsGained += onValue;
+        if (c === nominated && c !== 'red') {
+          pottedNominatedColour = true;
+          respotColor(frame.balls, c);
+        }
+        if (redsLeftBefore === 0 && c === clearanceColorBefore && c !== nominated) {
+          pottedTrueClearanceBall = true;
+        }
+      }
+
+      frame.scores[p] += pointsGained;
+      frame.currentBreak += pointsGained;
+      frame.highestBreak[p] = Math.max(frame.highestBreak[p], frame.currentBreak);
+
+      if (redsLeftBefore > 0) {
+        frame.targetPhase = 'COLOR';
+        frame.bannerMessage = `${frame.playerNames[p]} potted Free Ball (+${pointsGained}) — On a Colour! Break: ${frame.currentBreak}`;
+      } else if (pottedTrueClearanceBall || !pottedNominatedColour) {
+        // Only advance clearance if the real ball-on was potted (not just the substitute free ball!)
+        frame.clearanceIndex += 1;
+        advanceClearanceIndex(frame);
+        const nextColor = COLOR_ORDER[frame.clearanceIndex];
+        frame.bannerMessage = nextColor
+          ? `${frame.playerNames[p]} potted ${BALL_LABELS[clearanceColorBefore]} (+${pointsGained}) — Next: ${BALL_LABELS[nextColor]}`
+          : 'Frame complete!';
+      } else {
+        // Substitute colour respots, original clearance ball stays on!
+        frame.bannerMessage = `${frame.playerNames[p]} potted Free Ball (+${pointsGained}) — Still on ${BALL_LABELS[clearanceColorBefore]}!`;
       }
     } else {
       for (const c of pottedNonCue) {
         pointsGained += BALL_VALUES[c];
       }
-    }
+      frame.scores[p] += pointsGained;
+      frame.currentBreak += pointsGained;
+      frame.highestBreak[p] = Math.max(frame.highestBreak[p], frame.currentBreak);
 
-    frame.scores[p] += pointsGained;
-    frame.currentBreak += pointsGained;
-    frame.highestBreak[p] = Math.max(frame.highestBreak[p], frame.currentBreak);
-
-    // Advance target phase
-    if (frame.targetPhase === 'RED' || (prevFrame.freeBallActive && redsLeftBefore > 0)) {
-      frame.targetPhase = 'COLOR';
-      frame.bannerMessage = `${frame.playerNames[p]} potted ${pottedNonCue.map((c) => BALL_LABELS[c]).join(', ')} (+${pointsGained}) — On a Colour! Break: ${frame.currentBreak}`;
-    } else if (frame.targetPhase === 'COLOR') {
-      // Respot the potted colour when reds remain or just after the last red
-      for (const c of pottedNonCue) {
-        if (c !== 'red') respotColor(frame.balls, c);
+      // Advance target phase
+      if (frame.targetPhase === 'RED') {
+        frame.targetPhase = 'COLOR';
+        frame.bannerMessage = `${frame.playerNames[p]} potted ${pottedNonCue.map((c) => BALL_LABELS[c]).join(', ')} (+${pointsGained}) — On a Colour! Break: ${frame.currentBreak}`;
+      } else if (frame.targetPhase === 'COLOR') {
+        for (const c of pottedNonCue) {
+          if (c !== 'red') respotColor(frame.balls, c);
+        }
+        if (getRedsRemaining(frame.balls) > 0) {
+          frame.targetPhase = 'RED';
+          frame.bannerMessage = `${frame.playerNames[p]} potted ${pottedNonCue.map((c) => BALL_LABELS[c]).join(', ')} (+${pointsGained}) — Break: ${frame.currentBreak}`;
+        } else {
+          frame.targetPhase = 'COLOR_CLEARANCE';
+          frame.clearanceIndex = 0;
+          advanceClearanceIndex(frame);
+          frame.bannerMessage = `Final colours! Next: Yellow (2) · Break: ${frame.currentBreak}`;
+        }
+      } else if (frame.targetPhase === 'COLOR_CLEARANCE') {
+        frame.clearanceIndex += 1;
+        advanceClearanceIndex(frame);
+        const nextColor = COLOR_ORDER[frame.clearanceIndex];
+        frame.bannerMessage = nextColor
+          ? `${frame.playerNames[p]} potted ${BALL_LABELS[pottedNonCue[0]]} (+${pointsGained}) — Next: ${BALL_LABELS[nextColor]}`
+          : 'Frame complete!';
       }
-      if (getRedsRemaining(frame.balls) > 0) {
-        frame.targetPhase = 'RED';
-        frame.bannerMessage = `${frame.playerNames[p]} potted ${pottedNonCue.map((c) => BALL_LABELS[c]).join(', ')} (+${pointsGained}) — Break: ${frame.currentBreak}`;
-      } else {
-        frame.targetPhase = 'COLOR_CLEARANCE';
-        frame.clearanceIndex = 0;
-        frame.bannerMessage = `Final colours! Next: Yellow (2) · Break: ${frame.currentBreak}`;
-      }
-    } else if (frame.targetPhase === 'COLOR_CLEARANCE') {
-      frame.clearanceIndex += 1;
-      const nextColor = COLOR_ORDER[frame.clearanceIndex];
-      frame.bannerMessage = nextColor
-        ? `${frame.playerNames[p]} potted ${BALL_LABELS[pottedNonCue[0]]} (+${pointsGained}) — Next: ${BALL_LABELS[nextColor]}`
-        : `Frame complete!`;
     }
 
     frame.snookered = false;
-    if (checkFrameEnd(frame)) return frame;
+    if (checkFrameEnd(frame, opp)) return frame;
+    if (frame.respottedBlackMode && frame.phase !== 'FRAME_OVER') return frame;
 
     frame.phase = frame.mode === 'BOT' && p === 1 ? 'BOT_THINKING' : 'AIMING';
     return frame;
   }
 
-  // Legal safety / miss without pot -> switch turn
+  // Legal safety / no pot -> switch turn
   frame.currentBreak = 0;
   frame.currentPlayer = opp;
   if (getRedsRemaining(frame.balls) > 0) {
     frame.targetPhase = 'RED';
   } else {
     frame.targetPhase = 'COLOR_CLEARANCE';
-    // Ensure clearanceIndex points to lowest colour still on table
-    while (
-      frame.clearanceIndex < COLOR_ORDER.length &&
-      frame.balls.find((b) => b.color === COLOR_ORDER[frame.clearanceIndex])?.potted
-    ) {
-      frame.clearanceIndex++;
-    }
+    advanceClearanceIndex(frame);
   }
 
   frame.snookered = isPlayerSnookered(frame);

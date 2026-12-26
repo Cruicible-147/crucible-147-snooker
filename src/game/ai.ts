@@ -1,6 +1,58 @@
-import { BALL_DIAMETER, POCKETS } from './constants';
+import { BALL_DIAMETER, BAULK_X, D_RADIUS, POCKETS } from './constants';
+import { clampToD, hasOverlap } from './physics';
 import { getLegalTargetColors } from './rules';
 import type { BallState, BotDifficulty, FrameState, ShotInput } from './types';
+
+export function findBestDPlacementForBot(frame: FrameState): { x: number; z: number } {
+  const cue = frame.balls.find((b) => b.color === 'cue');
+  const ignoreId = cue?.id ?? 'cue';
+  const legalColors = getLegalTargetColors(frame);
+  const targets = frame.balls.filter((b) => !b.potted && legalColors.includes(b.color));
+
+  let bestPos: { x: number; z: number } = clampToD(BAULK_X - 0.14, -0.09);
+  let bestScore = -Infinity;
+
+  const candidates: Array<{ x: number; z: number }> = [];
+  for (let gx = 0; gx <= 4; gx++) {
+    const x = BAULK_X - (gx / 4) * (D_RADIUS - 0.03);
+    for (let gz = -4; gz <= 4; gz++) {
+      const z = (gz / 4) * (D_RADIUS - 0.03);
+      const clamped = clampToD(x, z);
+      candidates.push(clamped);
+    }
+  }
+
+  for (const c of candidates) {
+    if (hasOverlap(frame.balls, c.x, c.z, ignoreId)) continue;
+    let score = -Math.abs(c.z) * 0.2;
+    for (const t of targets) {
+      for (const p of POCKETS) {
+        const tpx = p.x - t.x;
+        const tpz = p.z - t.z;
+        const tpd = Math.hypot(tpx, tpz);
+        if (tpd < 0.05) continue;
+        const gx = t.x - (tpx / tpd) * BALL_DIAMETER;
+        const gz = t.z - (tpz / tpd) * BALL_DIAMETER;
+        const cgx = gx - c.x;
+        const cgz = gz - c.z;
+        const cgd = Math.hypot(cgx, cgz);
+        if (cgd < 0.04) continue;
+        const align = (cgx / cgd) * (tpx / tpd) + (cgz / cgd) * (tpz / tpd);
+        if (align < 0.25) continue;
+        const clearCue = isPathClear(frame.balls, c.x, c.z, gx, gz, new Set([ignoreId, t.id]));
+        const clearObj = isPathClear(frame.balls, t.x, t.z, p.x, p.z, new Set([ignoreId, t.id]));
+        if (clearCue && clearObj) {
+          score = Math.max(score, align * 3 - (cgd + tpd) * 0.5);
+        }
+      }
+    }
+    if (score > bestScore) {
+      bestScore = score;
+      bestPos = c;
+    }
+  }
+  return bestPos;
+}
 
 function isPathClear(
   balls: BallState[],

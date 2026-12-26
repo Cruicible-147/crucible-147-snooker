@@ -25,7 +25,7 @@ import { AimWheel } from './components/AimWheel';
 import { CuePowerControl } from './components/CuePowerControl';
 import { SpinElevationPad } from './components/SpinElevationPad';
 import { SnookerScene } from './game/SnookerScene';
-import { chooseBotShot, getSuggestedAimAngle } from './game/ai';
+import { chooseBotShot, findBestDPlacementForBot, getSuggestedAimAngle } from './game/ai';
 import { snookerAudio } from './game/audio';
 import { BALL_HEX, BALL_RADIUS, PHYSICS_DT, TABLE_HALF_LEN, TABLE_HALF_WID } from './game/constants';
 import {
@@ -43,6 +43,8 @@ import {
   getLegalTargetColors,
   getPointsRemaining,
   isColorLegal,
+  isPlayerSnookered,
+  placeCueBallSafelyInD,
   resolveShot,
 } from './game/rules';
 import type {
@@ -111,6 +113,14 @@ export function App() {
     shotWasElevated: false,
   });
   const cueStrikeAnimRef = useRef({ active: false, startTime: 0, power: 0.5 });
+  const preShotSnapshotRef = useRef<{
+    balls: BallState[];
+    targetPhase: FrameState['targetPhase'];
+    clearanceIndex: number;
+    nominatedColor: FrameState['nominatedColor'];
+    freeBallActive: boolean;
+    snookered: boolean;
+  } | null>(null);
 
   // Sync ballsRef whenever React frame resets or restores history
   useEffect(() => {
@@ -133,6 +143,16 @@ export function App() {
 
     snookerAudio.unlock();
     snookerAudio.playCueStrike(input.power);
+
+    // Save exact pre-shot state for official "Put opponent back in" miss replay!
+    preShotSnapshotRef.current = {
+      balls: ballsRef.current.map((b) => ({ ...b })),
+      targetPhase: sourceFrame.targetPhase,
+      clearanceIndex: sourceFrame.clearanceIndex,
+      nominatedColor: sourceFrame.nominatedColor,
+      freeBallActive: sourceFrame.freeBallActive,
+      snookered: sourceFrame.snookered,
+    };
 
     // Save undo snapshot for Practice mode
     if (sourceFrame.mode === 'PRACTICE') {
@@ -214,32 +234,55 @@ export function App() {
     });
   }, []);
 
-  // Foul action helper
+  // Foul action helper (follows official WPBSA rules including restoring pre-shot balls on REPLAY!)
   const applyFoulActionInternal = useCallback((action: 'PLAY' | 'FREE_BALL' | 'REPLAY') => {
     setFrame((prev) => {
       if (action === 'PLAY') {
-        return {
+        const nextFrame: FrameState = {
           ...prev,
-          phase: 'AIMING',
+          phase: prev.mode === 'BOT' && prev.currentPlayer === 1 ? 'BOT_THINKING' : 'AIMING',
           freeBallActive: false,
+          nominatedColor: null,
+          consecutiveMisses: 0,
+          lastFoul: null,
           bannerMessage: `${prev.playerNames[prev.currentPlayer]} plays from here`,
         };
+        nextFrame.snookered = isPlayerSnookered(nextFrame);
+        return nextFrame;
       }
       if (action === 'FREE_BALL') {
         return {
           ...prev,
-          phase: 'AIMING',
+          phase: prev.mode === 'BOT' && prev.currentPlayer === 1 ? 'BOT_THINKING' : 'AIMING',
           freeBallActive: true,
+          nominatedColor: null,
+          consecutiveMisses: 0,
+          lastFoul: null,
           bannerMessage: 'FREE BALL awarded — you may nominate any colour!',
         };
       }
-      const nextPlayer: 0 | 1 = prev.currentPlayer === 0 ? 1 : 0;
-      return {
+      // Put opponent back in: restore exact pre-shot ball positions & phase while keeping foul penalty & miss count!
+      const nextPlayer: 0 | 1 = prev.lastFoul?.byPlayer ?? (prev.currentPlayer === 0 ? 1 : 0);
+      const snap = preShotSnapshotRef.current;
+      const restoredBalls = snap ? snap.balls.map((b) => ({ ...b })) : prev.balls.map((b) => ({ ...b }));
+      ballsRef.current = restoredBalls.map((b) => ({ ...b }));
+      const restoredFrame: FrameState = {
         ...prev,
+        balls: restoredBalls,
+        targetPhase: snap ? snap.targetPhase : prev.targetPhase,
+        clearanceIndex: snap ? snap.clearanceIndex : prev.clearanceIndex,
+        nominatedColor: snap ? snap.nominatedColor : null,
+        freeBallActive: snap ? snap.freeBallActive : false,
+        snookered: snap ? snap.snookered : false,
         currentPlayer: nextPlayer,
+        lastFoul: null,
         phase: prev.mode === 'BOT' && nextPlayer === 1 ? 'BOT_THINKING' : 'AIMING',
-        bannerMessage: 'Put opponent back in to play again!',
+        bannerMessage: `Balls replaced — ${prev.playerNames[nextPlayer]} must play again!`,
       };
+      if (restoredFrame.mode === 'ONLINE_1V1' && mpRef.current?.role === 'HOST') {
+        mpRef.current.send({ type: 'SYNC_FRAME', frame: restoredFrame });
+      }
+      return restoredFrame;
     });
   }, []);
 
@@ -448,18 +491,67 @@ export function App() {
     return () => cancelAnimationFrame(rafId);
   }, [frame.phase]);
 
-  // Bot turn thinker
+  // Bot turn thinker (handles normal play, ball-in-hand after player in-off, foul choice & re-spotted black — never freezes!)
   useEffect(() => {
-    if (frame.phase !== 'BOT_THINKING' || frame.mode !== 'BOT') return;
-    const timer = window.setTimeout(() => {
-      const botShot = chooseBotShot(frame, frame.botDifficulty);
+    if (frame.mode !== 'BOT' || frame.currentPlayer !== 1) return;
+    if (
+      frame.phase !== 'BOT_THINKING' &&
+      frame.phase !== 'BALL_IN_HAND' &&
+      frame.phase !== 'FOUL_CHOICE'
+    ) {
+      return;
+    }
+
+    let fireTimer: number | null = null;
+    const thinkTimer = window.setTimeout(() => {
+      const liveFrame = frameRef.current;
+      if (liveFrame.mode !== 'BOT' || liveFrame.currentPlayer !== 1 || simActiveRef.current) return;
+
+      // Auto-resolve foul choice if it somehow landed on the bot
+      if (liveFrame.phase === 'FOUL_CHOICE') {
+        applyFoulActionInternal(liveFrame.lastFoul?.freeBallAvailable ? 'FREE_BALL' : 'PLAY');
+        return;
+      }
+
+      // If bot has ball-in-hand (player scratch or re-spotted black tie), pick best legal D position first!
+      const workingBalls = liveFrame.balls.map((b) => ({ ...b }));
+      let workingFrame: FrameState = { ...liveFrame, balls: workingBalls };
+      const cue = workingBalls.find((b) => b.color === 'cue');
+      if (cue && (cue.potted || liveFrame.phase === 'BALL_IN_HAND' || liveFrame.lastFoul?.reason.startsWith('In-off'))) {
+        if (cue.potted) {
+          placeCueBallSafelyInD(workingBalls, cue);
+        }
+        const bestD = findBestDPlacementForBot(workingFrame);
+        if (!hasOverlap(workingBalls, bestD.x, bestD.z, cue.id)) {
+          cue.x = bestD.x;
+          cue.z = bestD.z;
+          cue.y = 0;
+        }
+        ballsRef.current = workingBalls.map((b) => ({ ...b }));
+        workingFrame = { ...workingFrame, balls: workingBalls };
+      }
+
+      const botShot = chooseBotShot(workingFrame, workingFrame.botDifficulty);
       setShotInput(botShot);
-      window.setTimeout(() => {
-        executeShotInternal(botShot, frame);
+      fireTimer = window.setTimeout(() => {
+        const current = frameRef.current;
+        if (current.mode !== 'BOT' || current.currentPlayer !== 1 || simActiveRef.current) return;
+        const liveCue = ballsRef.current.find((b) => b.color === 'cue');
+        if (liveCue && liveCue.potted) {
+          placeCueBallSafelyInD(ballsRef.current, liveCue);
+        }
+        executeShotInternal(botShot, {
+          ...current,
+          balls: ballsRef.current.map((b) => ({ ...b })),
+        });
       }, 650);
-    }, 900);
-    return () => window.clearTimeout(timer);
-  }, [frame, executeShotInternal]);
+    }, 850);
+
+    return () => {
+      window.clearTimeout(thinkTimer);
+      if (fireTimer !== null) window.clearTimeout(fireTimer);
+    };
+  }, [frame.phase, frame.currentPlayer, frame.mode, frame.shotCount, executeShotInternal, applyFoulActionInternal]);
 
   // Smart turn-start camera alignment:
   // Whenever a turn begins (new frame, after shot simulation, after bot, or after foul choice),
@@ -812,7 +904,9 @@ export function App() {
         <div className="pointer-events-none fixed top-[74px] sm:top-[76px] left-1/2 -translate-x-1/2 z-10 max-w-[92vw]">
           <div className="bg-[#0b130e]/85 backdrop-blur-sm border border-[#d4af37]/25 rounded-full px-4 py-1 text-[11px] sm:text-xs text-[#f0eadc] whitespace-nowrap overflow-hidden text-ellipsis shadow-lg">
             {frame.phase === 'BOT_THINKING'
-              ? 'Bot is lining up a shot...'
+              ? frame.lastFoul
+                ? `${frame.bannerMessage} · Bot thinking...`
+                : 'Bot is lining up a shot...'
               : frame.mode === 'ONLINE_1V1' && !isLocalTurn && frame.phase !== 'SIMULATING'
               ? `Waiting for ${frame.playerNames[frame.currentPlayer]}'s shot...`
               : canPlaceCue && frame.phase === 'BALL_IN_HAND'
@@ -934,6 +1028,7 @@ export function App() {
             {frame.lastFoul.isMiss && (
               <p className="text-xs text-amber-300 mb-4">
                 Consecutive misses: {frame.lastFoul.missCount} / 3
+                {frame.lastFoul.missCount === 2 ? ' — One more awards the frame!' : ''}
               </p>
             )}
 
@@ -967,7 +1062,7 @@ export function App() {
                     onClick={() => handleFoulAction('REPLAY')}
                     className="w-full py-2.5 rounded-xl bg-white/10 border border-white/15 text-white font-semibold text-sm hover:bg-white/20 cursor-pointer"
                   >
-                    Put opponent back in
+                    Put opponent back in (replace balls)
                   </button>
                 )}
               </div>
