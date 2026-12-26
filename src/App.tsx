@@ -826,7 +826,7 @@ export function App() {
       {frame.phase !== 'MENU' && cameraViewLabel && (
         <div className="pointer-events-none fixed bottom-16 left-1/2 -translate-x-1/2 z-30">
           <div className="bg-[#0b130e]/90 backdrop-blur-md border border-[#d4af37]/40 rounded-full px-3.5 py-1 text-[11px] font-semibold text-[#fff1c2] shadow-xl">
-            {cameraViewLabel} · Double-tap to reset
+            {cameraViewLabel}
           </div>
         </div>
       )}

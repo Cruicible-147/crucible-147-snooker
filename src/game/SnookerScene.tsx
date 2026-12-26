@@ -1129,13 +1129,13 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     let startY = 0;
     let lastPointerX = 0;
     let lastPointerY = 0;
-    let viewTilt = 0; // -1 = Wide Table (photo-3), 0 = Low Aim (photo-1), +1 = Higher Lateral Aim (photo-2)
+    let smoothAimDx = 0;
+    let viewTilt = 0; // -1 = Wide Table (photo-3), 0 = Low Aim (photo-1), +1 = Higher Lateral Aim (photo-2, springs back on release!)
     let lastSeenResetToken = propsRef.current.camResetToken;
     let wasSimulating = false;
     let trackedObjId: string | null = null;
     const trackedLastPos = new THREE.Vector3(0, 0, 0);
-    const trackedVelDir = new THREE.Vector3(1, 0, 0);
-    const cueTrackDir = new THREE.Vector3(1, 0, 0);
+    const shotAnchorDir = new THREE.Vector3(1, 0, 0); // locked heading during shot to prevent dizzying spins
     let lastTapTime = 0;
     let labelClearTimer: number | null = null;
 
@@ -1143,7 +1143,11 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       const cb = propsRef.current.onCameraViewChange;
       if (!cb) return;
       const label =
-        tilt > 0.25 ? 'Elevated Angle' : tilt < -0.28 ? 'Wide Table View' : 'Low Aim View';
+        tilt > 0.25
+          ? 'Elevated Peek · Release to return'
+          : tilt < -0.28
+          ? 'Wide Table · Double-tap to reset'
+          : 'Low Aim View';
       cb(label);
       if (labelClearTimer !== null) window.clearTimeout(labelClearTimer);
       labelClearTimer = window.setTimeout(() => {
@@ -1192,6 +1196,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       startY = e.clientY;
       lastPointerX = e.clientX;
       lastPointerY = e.clientY;
+      smoothAimDx = 0;
       renderer.domElement.setPointerCapture(e.pointerId);
     };
 
@@ -1219,11 +1224,12 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
           interactionMode = 'CAM_TILT';
         } else {
           interactionMode = 'AIM';
+          smoothAimDx = 0;
         }
       }
 
       if (interactionMode === 'CAM_TILT') {
-        // Pull DOWN (dy > 0) -> +1 (slightly higher & lateral aiming view)
+        // Pull DOWN (dy > 0) -> +1 (elevated peek angle — automatically rebounds on release!)
         // Push UP   (dy < 0) -> -1 (wide overview of the whole table)
         viewTilt = Math.max(-1, Math.min(1, viewTilt + dy * 0.0068));
         showViewLabel(viewTilt, 1000);
@@ -1231,17 +1237,28 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       }
 
       if (interactionMode === 'AIM') {
-        const absDx = Math.abs(dx);
-        const t = Math.min(1, Math.max(0, (absDx - 1.5) / 16));
-        const baseMin = propsRef.current.cameraMode === 'OVERHEAD' ? 0.00065 : 0.00048;
-        const baseMax = propsRef.current.cameraMode === 'OVERHEAD' ? 0.0042 : 0.0034;
-        const sens = baseMin + (baseMax - baseMin) * (t * t);
-        propsRef.current.onAimDrag(dx * sens);
+        // Smooth finger/mouse jitter via low-pass filter + gentler fine sensitivity curve
+        smoothAimDx = smoothAimDx * 0.48 + dx * 0.52;
+        const absDx = Math.abs(smoothAimDx);
+        const t = Math.min(1, Math.max(0, (absDx - 1.5) / 18));
+        const smoothCurve = t * t * (3 - 2 * t); // smoothstep easing
+        const baseMin = propsRef.current.cameraMode === 'OVERHEAD' ? 0.00046 : 0.00032;
+        const baseMax = propsRef.current.cameraMode === 'OVERHEAD' ? 0.0030 : 0.0024;
+        const sens = baseMin + (baseMax - baseMin) * smoothCurve;
+        propsRef.current.onAimDrag(smoothAimDx * sens);
       }
     };
 
     const onPointerUp = () => {
+      if (interactionMode === 'CAM_TILT' && viewTilt > 0) {
+        // Clear toast quickly as downward peek springs back to Low Aim View
+        if (labelClearTimer !== null) window.clearTimeout(labelClearTimer);
+        labelClearTimer = window.setTimeout(() => {
+          propsRef.current.onCameraViewChange?.(null);
+        }, 250);
+      }
       interactionMode = 'NONE';
+      smoothAimDx = 0;
     };
 
     renderer.domElement.addEventListener('pointerdown', onPointerDown);
@@ -1389,12 +1406,12 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         (postCueStub.material as THREE.MeshBasicMaterial).opacity = isShort ? 0.2 : 0.65;
       }
 
-      // Detect shot start / end for post-shot object-ball tracking camera
+      // Detect shot start / end for calm wide post-shot camera
       const simNow = Boolean(propsRef.current.isSimulating);
       if (simNow && !wasSimulating) {
         trackedObjId = null;
-        trackedVelDir.set(Math.cos(sIn.aimAngle), 0, Math.sin(sIn.aimAngle));
-        cueTrackDir.set(Math.cos(sIn.aimAngle), 0, Math.sin(sIn.aimAngle));
+        // Lock camera direction once at strike start so the camera NEVER spins dizzyingly!
+        shotAnchorDir.set(Math.cos(sIn.aimAngle), 0, Math.sin(sIn.aimAngle));
       }
       wasSimulating = simNow;
 
@@ -1404,18 +1421,24 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         viewTilt = 0;
       }
 
-      // --- CAMERA FRAMING (Matches Snooker Stars live TV sight-line + object-ball -> cue-ball follow!) ---
-      let camLerpPos = 0.14;
-      let camLerpLook = 0.18;
+      // Smooth spring-back rebound: if user dragged DOWN (viewTilt > 0) and released, glide right back to 0!
+      if (interactionMode !== 'CAM_TILT' && viewTilt > 0) {
+        viewTilt *= Math.pow(0.015, dtSec); // crisp ~0.35s smooth rebound
+        if (viewTilt < 0.005) viewTilt = 0;
+      }
+
+      // --- CAMERA FRAMING (Anti-dizziness calm wide shot camera + smooth aiming view!) ---
+      let camLerpPos = 0.11;
+      let camLerpLook = 0.15;
 
       if (cMode === 'OVERHEAD') {
         desiredPos.set(0, 4.18, 0.01);
         desiredLook.set(0, 0, 0);
       } else if (simNow) {
-        // Count moving object balls (non-cue) to detect impact vs full-pack break scatter
-        let movingNonCue = 0;
+        // Track the primary struck object ball purely for framing midpoint alongside the cue ball
         let fastestObj: BallState | null = null;
         let fastestSpd = 0.05;
+        let movingNonCue = 0;
         for (const b of balls) {
           if (b.color === 'cue' || b.potted) continue;
           const sp = Math.hypot(b.vx, b.vz);
@@ -1427,65 +1450,50 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
             }
           }
         }
-
-        // Lock onto the first object ball struck!
         if (!trackedObjId && fastestObj) {
           trackedObjId = fastestObj.id;
           trackedLastPos.set(fastestObj.x, 0.02, fastestObj.z);
         }
-
         const trackedBall = trackedObjId ? balls.find((b) => b.id === trackedObjId) : null;
-
-        if (movingNonCue >= 4) {
-          // Big break / cluster scatter: lift into dramatic broadcast wide shot over table center
-          desiredPos.set(0, 1.98, 2.45);
-          desiredLook.set(0.35, 0.02, 0);
-          camLerpPos = 0.055;
-          camLerpLook = 0.08;
-        } else if (trackedBall && !trackedBall.potted) {
-          // Object ball is rolling on the table -> track its path toward the pocket!
+        if (trackedBall && !trackedBall.potted) {
           trackedLastPos.set(trackedBall.x, 0.02, trackedBall.z);
-          const sp = Math.hypot(trackedBall.vx, trackedBall.vz);
-          if (sp > 0.06) {
-            trackedVelDir.set(trackedBall.vx / sp, 0, trackedBall.vz / sp);
-          }
-          desiredPos.set(
-            trackedLastPos.x - trackedVelDir.x * 1.48,
-            0.88,
-            trackedLastPos.z - trackedVelDir.z * 1.48
-          );
-          desiredLook.set(
-            trackedLastPos.x + trackedVelDir.x * 0.45,
-            0.02,
-            trackedLastPos.z + trackedVelDir.z * 0.45
-          );
-          camLerpPos = 0.075;
-          camLerpLook = 0.11;
-        } else if (cue && !cue.potted) {
-          // Either before contact OR immediately after the object ball drops into the pocket ->
-          // smoothly follow the cue ball as it finishes its positional roll!
-          const cSpd = Math.hypot(cue.vx, cue.vz);
-          if (cSpd > 0.06) {
-            cueTrackDir.set(cue.vx / cSpd, 0, cue.vz / cSpd);
-          }
-          const isPostPot = Boolean(trackedBall && trackedBall.potted);
-          desiredPos.set(
-            cue.x - cueTrackDir.x * (isPostPot ? 1.46 : 1.55),
-            isPostPot ? 0.84 : 0.72,
-            cue.z - cueTrackDir.z * (isPostPot ? 1.46 : 1.55)
-          );
-          desiredLook.set(
-            cue.x + cueTrackDir.x * (isPostPot ? 0.45 : 0.75),
-            0.02,
-            cue.z + cueTrackDir.z * (isPostPot ? 0.45 : 0.75)
-          );
-          camLerpPos = isPostPot ? 0.075 : 0.09;
-          camLerpLook = isPostPot ? 0.105 : 0.12;
-        } else {
-          desiredPos.set(-2.4, 1.55, 1.2);
-          desiredLook.set(0.2, 0.02, 0);
-          camLerpPos = 0.06;
         }
+
+        // Compute calm shared framing center covering BOTH the cue ball AND object ball
+        let focusX = 0;
+        let focusZ = 0;
+        let spread = 1.4;
+        if (cue && !cue.potted && trackedBall && !trackedBall.potted && movingNonCue < 4) {
+          const midX = (cue.x + trackedBall.x) * 0.5;
+          const midZ = (cue.z + trackedBall.z) * 0.5;
+          // Blend softly toward table center so the camera barely translates — zero dizziness!
+          focusX = midX * 0.42;
+          focusZ = midZ * 0.42;
+          spread = Math.hypot(cue.x - trackedBall.x, cue.z - trackedBall.z);
+        } else if (cue && !cue.potted && movingNonCue < 4) {
+          // Before contact or after object ball pots: calmly frame cue ball & nearby table area
+          focusX = cue.x * 0.35;
+          focusZ = cue.z * 0.35;
+          spread = 1.25;
+        } else {
+          // Multi-ball scatter / pack break: steady wide panoramic arena shot
+          focusX = 0.25;
+          focusZ = 0;
+          spread = 2.6;
+        }
+
+        // Keep locked heading behind the shot line at a calm elevated wide altitude!
+        const calmDist = Math.min(3.35, 2.25 + spread * 0.38);
+        const calmHeight = Math.min(2.38, 1.78 + spread * 0.24);
+        desiredPos.set(
+          focusX - shotAnchorDir.x * calmDist,
+          calmHeight,
+          focusZ - shotAnchorDir.z * calmDist
+        );
+        desiredLook.set(focusX, 0.02, focusZ);
+        // Ultra-calm low-speed glide so the shot feels rock-steady and never dizzying!
+        camLerpPos = 0.048;
+        camLerpLook = 0.068;
       } else if (cMode === 'MASSE' && cue && !cue.potted) {
         const dirX = Math.cos(sIn.aimAngle);
         const dirZ = Math.sin(sIn.aimAngle);

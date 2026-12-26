@@ -9,6 +9,7 @@ interface AimWheelProps {
 
 export const AimWheel: React.FC<AimWheelProps> = ({ aimAngle, onNudge, disabled = false }) => {
   const lastX = useRef<number | null>(null);
+  const smoothDx = useRef<number>(0);
   const holdTimerRef = useRef<number | null>(null);
   const holdIntervalRef = useRef<number | null>(null);
   const [fineMode, setFineMode] = useState(true); // Default to ultra-fine Micro precision!
@@ -18,10 +19,10 @@ export const AimWheel: React.FC<AimWheelProps> = ({ aimAngle, onNudge, disabled 
   if (deg > 180) deg -= 360;
   if (deg < -180) deg += 360;
 
-  // Fine mode: 0.00018 rad/px (~0.010°/px!) — effortless long-pot precision!
-  // Std mode:  0.00095 rad/px (~0.054°/px) — quick medium adjustments
-  const dragSens = fineMode ? 0.00018 : 0.00095;
-  const tapStep = fineMode ? 0.00035 : 0.0020; // 0.02° vs 0.11°
+  // Fine mode: 0.00014 rad/px (~0.008°/px!) — silky long-pot precision!
+  // Std mode:  0.00080 rad/px (~0.046°/px) — smooth medium adjustments
+  const dragSens = fineMode ? 0.00014 : 0.00080;
+  const tapStep = fineMode ? 0.00030 : 0.0018; // 0.017° vs 0.10°
 
   const stopHold = () => {
     if (holdTimerRef.current !== null) {
@@ -86,19 +87,23 @@ export const AimWheel: React.FC<AimWheelProps> = ({ aimAngle, onNudge, disabled 
         onPointerDown={(e) => {
           if (disabled) return;
           lastX.current = e.clientX;
+          smoothDx.current = 0;
           e.currentTarget.setPointerCapture(e.pointerId);
         }}
         onPointerMove={(e) => {
           if (lastX.current === null || disabled) return;
           const dx = e.clientX - lastX.current;
           lastX.current = e.clientX;
-          onNudge(dx * dragSens);
+          smoothDx.current = smoothDx.current * 0.45 + dx * 0.55;
+          onNudge(smoothDx.current * dragSens);
         }}
         onPointerUp={() => {
           lastX.current = null;
+          smoothDx.current = 0;
         }}
         onPointerCancel={() => {
           lastX.current = null;
+          smoothDx.current = 0;
         }}
         className={`relative h-8 w-36 sm:w-48 rounded-lg overflow-hidden border border-[#d4af37]/50 bg-gradient-to-b from-[#2b210d] via-[#4a3915] to-[#1f1708] cursor-ew-resize touch-none flex items-center justify-center ${
           disabled ? 'opacity-45' : ''

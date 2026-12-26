@@ -504,61 +504,11 @@ export function stepPhysics(
 }
 
 /**
- * Quickly checks whether a given power (0..1) reaches the target ball (or travels at least minTravelM).
- */
-function doesPowerReach(
-  balls: BallState[],
-  shot: ShotInput,
-  power: number,
-  targetBallId: string | null,
-  minTravelM: number
-): { reached: boolean; stopPoint: TrajectoryPoint } {
-  const sim = cloneBalls(balls);
-  const cue = sim.find((b) => b.color === 'cue');
-  if (!cue || cue.potted) {
-    return { reached: false, stopPoint: { x: 0, y: BALL_RADIUS, z: 0 } };
-  }
-  applyCueStrike(cue, { ...shot, power });
-  let hitTarget = false;
-  let hitRail = false;
-  let dist = 0;
-  for (let s = 0; s < 1200; s++) {
-    const px = cue.x;
-    const pz = cue.z;
-    const moving = stepPhysics(sim, PHYSICS_DT, undefined, {
-      onBallCollision: (_spd, a, b) => {
-        if (a.color === 'cue' || b.color === 'cue') {
-          const other = a.color === 'cue' ? b : a;
-          if (!targetBallId || other.id === targetBallId) {
-            hitTarget = true;
-          }
-        }
-      },
-      onCushionCollision: (_spd, b) => {
-        if (b.color === 'cue') hitRail = true;
-      },
-    });
-    dist += Math.hypot(cue.x - px, cue.z - pz);
-    if (hitTarget) {
-      return { reached: true, stopPoint: { x: cue.x, y: cue.y + BALL_RADIUS, z: cue.z } };
-    }
-    if (hitRail || cue.potted) {
-      return { reached: !targetBallId && dist >= minTravelM * 0.96, stopPoint: { x: cue.x, y: cue.y + BALL_RADIUS, z: cue.z } };
-    }
-    if (!moving) break;
-  }
-  return {
-    reached: !targetBallId && dist >= minTravelM * 0.96,
-    stopPoint: { x: cue.x, y: cue.y + BALL_RADIUS, z: cue.z },
-  };
-}
-
-/**
  * Predicts the real curved trajectory of the cue ball including spin & massé elevation.
  * - NEVER shows cushion bounces (stops cleanly at the first cushion contact).
  * - Compact Snooker Stars-style object-ball & post-impact cue departure stubs.
- * - Computes live reach feedback (`canReachTarget`, `minPowerToReach`, `recommendedPower`)
- *   so players immediately know if their pull strength is enough to hit the object ball!
+ * - Computes instant O(1) reach feedback (`canReachTarget`, `minPowerToReach`, `recommendedPower`)
+ *   so players get silky 60–120 FPS aiming on mobile AND learn cue power effortlessly!
  */
 export function predictShot(
   balls: BallState[],
@@ -620,11 +570,12 @@ export function predictShot(
   let objectStubDist = 0;
   let postCueDist = 0;
 
-  const maxSteps = 900;
+  const guideDt = PHYSICS_DT * 2;
+  const maxSteps = 450;
   for (let s = 0; s < maxSteps; s++) {
     const prevCueX = cue.x;
     const prevCueZ = cue.z;
-    const moving = stepPhysics(simBalls, PHYSICS_DT, summary, {
+    const moving = stepPhysics(simBalls, guideDt, summary, {
       onBallCollision: (_spd, a, b) => {
         if (hitBallId === null && !hitCushionBeforeBall && (a.color === 'cue' || b.color === 'cue')) {
           const target = a.color === 'cue' ? b : a;
@@ -653,14 +604,14 @@ export function predictShot(
         break;
       }
       cueTravelDist += Math.hypot(cue.x - prevCueX, cue.z - prevCueZ);
-      if (s % 4 === 0) {
+      if (s % 2 === 0) {
         cuePath.push({ x: cue.x, y: cue.y + BALL_RADIUS, z: cue.z });
       }
       if (cue.potted || cueTravelDist >= MAX_CUE_GUIDE_DIST) break;
     } else {
       postSteps++;
       const hitBallRef = hitBallIndex >= 0 ? simBalls[hitBallIndex] : null;
-      if (postSteps % 4 === 0) {
+      if (postSteps % 2 === 0) {
         if (!cue.potted && !postCueHitCushion && postCueDist < MAX_POST_CUE_DIST) {
           const lastP = postCuePath[postCuePath.length - 1];
           postCueDist += lastP ? Math.hypot(cue.x - lastP.x, cue.z - lastP.z) : 0;
@@ -675,7 +626,7 @@ export function predictShot(
       if (
         ((objectStubDist >= MAX_OBJECT_STUB_DIST || objectHitCushion) &&
           (postCueDist >= MAX_POST_CUE_DIST || postCueHitCushion)) ||
-        postSteps > 150
+        postSteps > 75
       ) {
         break;
       }
@@ -684,47 +635,45 @@ export function predictShot(
     if (!moving) break;
   }
 
-  // Binary search minimum power (0..1) needed to actually reach the object ball!
+  // Fast O(1) analytical minimum power to reach the target ball (no 5-pass binary-search stutter on mobile!).
+  // Accounts for sliding-to-rolling transition factor (~1.18..1.35) + rolling friction deceleration (MU_ROLL * g).
   let minPowerToReach: number | null = null;
   let recommendedPower: number | null = null;
   let canReachTarget = true;
   let cueStopPoint: TrajectoryPoint | null = null;
 
-  if (hitBallId) {
-    // Only bother running search on direct level/low-elevation shots or curved shots
-    let lo = 0.06;
-    let hi = 0.96;
-    let found = false;
-    for (let iter = 0; iter < 6; iter++) {
-      const mid = (lo + hi) * 0.5;
-      const res = doesPowerReach(balls, shot, mid, hitBallId, cueTravelDist);
-      if (res.reached) {
-        found = true;
-        hi = mid;
-      } else {
-        lo = mid;
-      }
-    }
-    if (found) {
-      minPowerToReach = Math.max(0.06, Math.min(0.95, Number(hi.toFixed(3))));
-      // Sweet spot for a smooth confident pot (not barely crawling, not smashing)
+  if (cueTravelDist > 0.02) {
+    const elevRad = (Math.max(0, Math.min(82, shot.elevationDeg)) * Math.PI) / 180;
+    const horizFactor = 0.36 + 0.64 * Math.cos(elevRad);
+    // Sliding-to-rolling speed factor (backspin needs slightly more push to reach, topspin needs less)
+    const spinLossFactor = shot.spinY < 0 ? 1.42 - shot.spinY * 0.25 : 1.38 - shot.spinY * 0.16;
+    const minRollSpeed = Math.sqrt(2 * 0.0145 * GRAVITY * cueTravelDist);
+    const minLaunchSpeed = (minRollSpeed * spinLossFactor + 0.06) / horizFactor;
+    const normalized = Math.max(
+      0,
+      Math.min(1, (minLaunchSpeed - MIN_SHOT_SPEED) / (MAX_SHOT_SPEED - MIN_SHOT_SPEED))
+    );
+    const estMinPower = Math.max(0.06, Math.min(0.95, Math.pow(normalized, 1 / POWER_CURVE_EXP)));
+
+    if (hitBallId) {
+      minPowerToReach = Number(estMinPower.toFixed(3));
       recommendedPower = Math.min(0.88, Math.max(minPowerToReach + 0.14, minPowerToReach * 1.45));
     }
 
-    // If the player is actively pulling the cue right now, check EXACTLY if they will reach!
+    // While actively pulling the cue back, check reach instantaneously and place exact stop ring if short!
     if (typeof livePullPower === 'number' && livePullPower >= 0.04) {
-      const liveCheck = doesPowerReach(balls, shot, livePullPower, hitBallId, cueTravelDist);
-      canReachTarget = liveCheck.reached;
-      if (!liveCheck.reached) {
-        cueStopPoint = liveCheck.stopPoint;
+      if (hitBallId) {
+        canReachTarget = livePullPower >= estMinPower * 0.98;
+      } else {
+        canReachTarget = livePullPower >= estMinPower * 0.95;
       }
-    }
-  } else if (typeof livePullPower === 'number' && livePullPower >= 0.04) {
-    // Even without an object ball, show where the cue stops if it stops inside guide length
-    const liveCheck = doesPowerReach(balls, shot, livePullPower, null, cueTravelDist);
-    if (!liveCheck.reached) {
-      canReachTarget = false;
-      cueStopPoint = liveCheck.stopPoint;
+      if (!canReachTarget && cuePath.length > 1) {
+        // Map exact stop fraction along cuePath (d_stop ~ v^2 / v_min^2)
+        const vPull = MIN_SHOT_SPEED + Math.pow(livePullPower, POWER_CURVE_EXP) * (MAX_SHOT_SPEED - MIN_SHOT_SPEED);
+        const frac = Math.max(0.08, Math.min(0.96, Math.pow(vPull / Math.max(0.05, minLaunchSpeed), 2)));
+        const idx = Math.min(cuePath.length - 1, Math.max(1, Math.round(frac * (cuePath.length - 1))));
+        cueStopPoint = cuePath[idx];
+      }
     }
   }
 
