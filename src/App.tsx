@@ -16,13 +16,13 @@ import {
   Bot,
   Sparkles,
   Crosshair,
-  Play,
   Home,
   Wifi,
   WifiOff,
   X,
 } from 'lucide-react';
 import { AimWheel } from './components/AimWheel';
+import { CuePowerControl } from './components/CuePowerControl';
 import { SpinElevationPad } from './components/SpinElevationPad';
 import { SnookerScene } from './game/SnookerScene';
 import { chooseBotShot } from './game/ai';
@@ -70,6 +70,7 @@ export function App() {
     phase: 'MENU',
   }));
   const [shotInput, setShotInput] = useState<ShotInput>(DEFAULT_SHOT);
+  const [cuePullPower, setCuePullPower] = useState(0);
   const [cameraMode, setCameraMode] = useState<CameraMode>('PLAYER');
   const [muted, setMuted] = useState(false);
   const [showSpinPad, setShowSpinPad] = useState(true);
@@ -190,12 +191,17 @@ export function App() {
       cue.vx = 0;
       cue.vy = 0;
       cue.vz = 0;
+      cue.wx = 0;
+      cue.wy = 0;
+      cue.wz = 0;
       ballsRef.current = nextBalls.map((b) => ({ ...b }));
       return {
         ...prev,
         balls: nextBalls,
-        phase: 'AIMING',
-        bannerMessage: prev.mode === 'PRACTICE' ? 'Ball placed — ready to shoot' : 'Aim & take your shot',
+        // Keep BALL_IN_HAND active so the player can smoothly slide & adjust inside the D until ready!
+        bannerMessage: prev.phase === 'BALL_IN_HAND'
+          ? 'Drag cue ball inside D · Aim · Pull cue to break'
+          : 'Cue ball placed — pull cue to shoot',
       };
     });
   }, []);
@@ -539,6 +545,7 @@ export function App() {
         prediction={prediction}
         cameraMode={cameraMode}
         showCueAndGuides={canShoot}
+        cuePullPower={cuePullPower}
         cueStrikeAnimRef={cueStrikeAnimRef}
         ballInHand={frame.phase === 'BALL_IN_HAND' && isLocalTurn}
         freePlacement={freePlacement}
@@ -723,7 +730,7 @@ export function App() {
               : frame.mode === 'ONLINE_1V1' && !isLocalTurn && frame.phase !== 'SIMULATING'
               ? `Waiting for ${frame.playerNames[frame.currentPlayer]}'s shot...`
               : canPlaceCue && frame.phase === 'BALL_IN_HAND'
-              ? 'Tap inside the glowing D-zone to place the cue ball'
+              ? 'Drag cue ball anywhere in the glowing D · Pull cue right to shoot'
               : frame.bannerMessage}
           </div>
         </div>
@@ -754,46 +761,25 @@ export function App() {
         </div>
       )}
 
-      {/* RIGHT SIDE: Power Slider + Strike Button */}
+      {/* RIGHT SIDE: Real-Time Pull-Back Cue Stick */}
       {frame.phase !== 'MENU' && (
-        <div className="fixed right-3 bottom-20 sm:bottom-5 z-20 bg-[#0e1712]/88 backdrop-blur-md border border-[#d4af37]/30 rounded-2xl p-3 shadow-2xl flex flex-col items-center gap-2.5 w-[90px]">
-          <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#d4af37]">
-            Power
-          </span>
-
-          {/* Visual Vertical Power Meter */}
-          <div className="relative h-32 w-8 rounded-full bg-black/45 border border-white/15 overflow-hidden flex items-end">
-            <div
-              className="power-bar-fill w-full rounded-b-full transition-all duration-75"
-              style={{ height: `${Math.round(shotInput.power * 100)}%` }}
-            />
-            <input
-              type="range"
-              min={8}
-              max={100}
-              value={Math.round(shotInput.power * 100)}
-              disabled={!canShoot}
-              onChange={(e) =>
-                setShotInput((prev) => ({ ...prev, power: Number(e.target.value) / 100 }))
-              }
-              aria-label="Shot power"
-              className="absolute inset-0 opacity-0 cursor-ns-resize"
-              style={{ writingMode: 'vertical-lr', direction: 'rtl' } as React.CSSProperties}
-            />
-          </div>
-
-          <span className="text-xs font-bold text-white tabular-nums">
-            {Math.round(shotInput.power * 100)}%
-          </span>
-
-          <button
-            type="button"
+        <div className="fixed right-3 bottom-20 sm:bottom-5 z-20">
+          <CuePowerControl
+            power={cuePullPower}
             disabled={!canShoot}
-            onClick={() => executeShot(shotInput, frame)}
-            className="w-full py-2.5 rounded-xl bg-gradient-to-b from-[#e5c158] to-[#b88f1e] hover:from-[#f0d16e] hover:to-[#c99e27] text-[#111713] font-bold text-xs uppercase tracking-wider shadow-lg disabled:opacity-35 cursor-pointer flex items-center justify-center gap-1"
-          >
-            <Play className="w-3.5 h-3.5 fill-current" /> Hit
-          </button>
+            onPowerChange={(p) => {
+              setCuePullPower(p);
+              if (p > 0.05) {
+                setShotInput((prev) => ({ ...prev, power: p }));
+              }
+            }}
+            onShoot={(firedPower) => {
+              setCuePullPower(0);
+              const shotToFire: ShotInput = { ...shotInput, power: firedPower };
+              setShotInput(shotToFire);
+              executeShot(shotToFire, frame);
+            }}
+          />
         </div>
       )}
 

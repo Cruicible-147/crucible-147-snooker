@@ -1,15 +1,17 @@
 import {
   BALL_DIAMETER,
+  BALL_FRICTION_THROW,
   BALL_RADIUS,
   BALL_RESTITUTION,
   BALL_VALUES,
   BAULK_X,
   CUSHION_RESTITUTION,
+  CUSHION_SEGMENTS,
   D_RADIUS,
   GRAVITY,
+  JAW_KNUCKLE_RADIUS,
   MASSE_CURVE_GAIN,
   MAX_SHOT_SPEED,
-  MIDDLE_MOUTH_HALF,
   MIN_SHOT_SPEED,
   MU_ROLL,
   MU_SLIDE,
@@ -22,8 +24,6 @@ import {
   SPOTS,
   TABLE_HALF_LEN,
   TABLE_HALF_WID,
-  CORNER_MOUTH_HALF,
-  BALL_FRICTION_THROW,
 } from './constants';
 import type { BallState, ShotInput, ShotPrediction, ShotSummary, TrajectoryPoint } from './types';
 
@@ -41,7 +41,7 @@ export function createInitialBalls(): BallState[] {
     value: 0,
     x: BAULK_X - 0.14,
     y: 0,
-    z: -0.1,
+    z: -0.09,
     vx: 0,
     vy: 0,
     vz: 0,
@@ -73,7 +73,7 @@ export function createInitialBalls(): BallState[] {
   });
 
   // 15 Reds triangle just behind Pink
-  const gap = 0.0022;
+  const gap = 0.0018;
   const rowDx = Math.sqrt(3) * (BALL_RADIUS + gap * 0.5);
   const startX = SPOTS.pink.x + BALL_DIAMETER + 0.005;
   let redIdx = 1;
@@ -111,11 +111,11 @@ export function isInsideD(x: number, z: number): boolean {
 }
 
 export function clampToD(x: number, z: number): { x: number; z: number } {
-  const clampedX = Math.min(BAULK_X, Math.max(-TABLE_HALF_LEN + BALL_RADIUS + 0.01, x));
+  const clampedX = Math.min(BAULK_X, Math.max(-TABLE_HALF_LEN + BALL_RADIUS + 0.015, x));
   const dx = clampedX - BAULK_X;
   const dz = z;
   const dist = Math.hypot(dx, dz);
-  const maxR = D_RADIUS - 0.003;
+  const maxR = D_RADIUS - 0.004;
   if (dist > maxR && dist > 1e-6) {
     return {
       x: BAULK_X + (dx / dist) * maxR,
@@ -126,7 +126,7 @@ export function clampToD(x: number, z: number): { x: number; z: number } {
 }
 
 export function hasOverlap(balls: BallState[], x: number, z: number, ignoreId: string): boolean {
-  const minDistSq = (BALL_DIAMETER + 0.003) * (BALL_DIAMETER + 0.003);
+  const minDistSq = (BALL_DIAMETER + 0.002) * (BALL_DIAMETER + 0.002);
   for (const b of balls) {
     if (b.potted || b.id === ignoreId) continue;
     const dx = b.x - x;
@@ -138,19 +138,16 @@ export function hasOverlap(balls: BallState[], x: number, z: number, ignoreId: s
 
 /**
  * Applies a cue strike to the cue ball with true spin (top/back/side English)
- * and cue elevation angle (0–85° for authentic swerve / massé curves).
+ * and cue elevation angle (0–82° for authentic swerve / massé curves).
  */
 export function applyCueStrike(cue: BallState, shot: ShotInput): void {
-  const power = Math.max(0.02, Math.min(1, shot.power));
-  const elevRad = (Math.max(0, Math.min(85, shot.elevationDeg)) * Math.PI) / 180;
-  const speed = MIN_SHOT_SPEED + Math.pow(power, 1.32) * (MAX_SHOT_SPEED - MIN_SHOT_SPEED);
+  const power = Math.max(0.04, Math.min(1, shot.power));
+  const elevRad = (Math.max(0, Math.min(82, shot.elevationDeg)) * Math.PI) / 180;
+  const speed = MIN_SHOT_SPEED + Math.pow(power, 1.28) * (MAX_SHOT_SPEED - MIN_SHOT_SPEED);
 
   const dirX = Math.cos(shot.aimAngle);
   const dirZ = Math.sin(shot.aimAngle);
-  const rightX = -dirZ;
-  const rightZ = dirX;
 
-  // Horizontal launch speed reduces with steeper cue elevation (energy goes into spin + downward push)
   const cosE = Math.cos(elevRad);
   const sinE = Math.sin(elevRad);
   const horizFactor = 0.28 + 0.72 * cosE;
@@ -159,29 +156,27 @@ export function applyCueStrike(cue: BallState, shot: ShotInput): void {
   cue.vx = dirX * v0;
   cue.vz = dirZ * v0;
 
-  // Slight hop/jump on very steep elevation with hard strike
-  if (shot.elevationDeg >= 38 && power >= 0.45 && shot.spinY > -0.35) {
-    cue.vy = Math.min(0.62, sinE * power * 0.65);
+  // Slight hop on steep elevation with firm stroke
+  if (shot.elevationDeg >= 40 && power >= 0.5 && shot.spinY > -0.3) {
+    cue.vy = Math.min(0.55, sinE * power * 0.55);
   } else {
     cue.vy = 0;
   }
 
-  // Angular velocity imparted by off-center tip strike (r_tip ~ 0.65 * R max)
-  const spinScale = (speed / BALL_RADIUS) * 0.62;
+  // Off-center tip strike angular velocity
+  const spinScale = (speed / BALL_RADIUS) * 0.65;
   const fwdSpin = shot.spinY * spinScale * (0.45 + 0.55 * cosE); // top (+)/back (-)
   const sideSpin = shot.spinX * spinScale;                        // right (+)/left (-)
 
-  // Pure roll axis for forward motion (dirX, dirZ) is (wx, wz) = (-dirZ, dirX) * w_fwd
-  cue.wx = -dirZ * fwdSpin;
-  cue.wz = dirX * fwdSpin;
+  // Forward roll axis: vx -> wz = -vx/R, vz -> wx = +vz/R
+  cue.wx = dirZ * fwdSpin;
+  cue.wz = -dirX * fwdSpin;
 
-  // Tilted side spin from elevated cue creates BOTH vertical-axis English (wy)
-  // AND horizontal-axis swerve spin aligned with the shot direction (dirX, dirZ)!
-  // That horizontal swerve spin produces the classic curved massé trajectory.
-  const swerveComponent = sideSpin * sinE * 2.15;
-  cue.wy = sideSpin * (0.35 + 0.65 * cosE);
-  cue.wx += rightX * (-swerveComponent * 0.0) + dirX * swerveComponent;
-  cue.wz += rightZ * (-swerveComponent * 0.0) + dirZ * swerveComponent;
+  // Side English (wy) + tilted swerve axis aligned with aim direction for massé curve
+  cue.wy = sideSpin * (0.38 + 0.62 * cosE);
+  const swerveSpin = sideSpin * sinE * 2.25;
+  cue.wx += dirX * swerveSpin;
+  cue.wz += dirZ * swerveSpin;
 }
 
 export interface PhysicsCallbacks {
@@ -190,13 +185,102 @@ export interface PhysicsCallbacks {
   onPocket?: (b: BallState, pocketId: string) => void;
 }
 
-function isNearPocketMouth(x: number, z: number): boolean {
-  // End cushions (+/- X)
-  if (Math.abs(Math.abs(z) - TABLE_HALF_WID) < CORNER_MOUTH_HALF) return true;
-  // Side cushions (+/- Z)
-  if (Math.abs(Math.abs(x) - TABLE_HALF_LEN) < CORNER_MOUTH_HALF) return true;
-  if (Math.abs(x) < MIDDLE_MOUTH_HALF) return true;
-  return false;
+/**
+ * Exact collision response between a moving ball and all 6 straight cushion rails
+ * plus the 12 rounded pocket jaw knuckles. Prevents sticking and produces true snooker rebounds.
+ */
+function resolveCushionCollisions(
+  b: BallState,
+  summary?: ShotSummary,
+  callbacks?: PhysicsCallbacks
+): void {
+  let collided = false;
+  let maxImpact = 0;
+
+  for (const seg of CUSHION_SEGMENTS) {
+    const sx = seg.x2 - seg.x1;
+    const sz = seg.z2 - seg.z1;
+    const segLenSq = sx * sx + sz * sz;
+    if (segLenSq < 1e-8) continue;
+
+    // Projection along the straight rail segment
+    const proj = ((b.x - seg.x1) * sx + (b.z - seg.z1) * sz) / segLenSq;
+
+    if (proj >= 0 && proj <= 1) {
+      // Interior straight cushion face collision
+      const signedDist = (b.x - seg.x1) * seg.nx + (b.z - seg.z1) * seg.nz;
+      if (signedDist < BALL_RADIUS && signedDist > -0.05) {
+        // Push cleanly out onto playing surface
+        const pen = BALL_RADIUS - signedDist;
+        b.x += seg.nx * pen;
+        b.z += seg.nz * pen;
+
+        const vn = b.vx * seg.nx + b.vz * seg.nz;
+        if (vn < 0) {
+          const impact = -vn;
+          maxImpact = Math.max(maxImpact, impact);
+          // Tangent unit vector along rail face
+          const tx = -seg.nz;
+          const tz = seg.nx;
+          const vt = b.vx * tx + b.vz * tz;
+
+          // Reflect normal velocity with lively snooker restitution
+          const newVn = impact * CUSHION_RESTITUTION;
+
+          // Running / check side spin effect scaled cleanly by impact speed (prevents low-speed jitter!)
+          const spinEffect = Math.min(1, impact / 0.75) * b.wy * BALL_RADIUS * SIDE_SPIN_CUSHION_FACTOR;
+          const newVt = vt * 0.96 - spinEffect;
+
+          b.vx = seg.nx * newVn + tx * newVt;
+          b.vz = seg.nz * newVn + tz * newVt;
+
+          // Cushion absorbs part of side English and adds tiny cloth-matching roll
+          b.wy *= 0.62;
+          collided = true;
+        }
+      }
+    } else {
+      // Endpoint rounded pocket jaw knuckle collision (smooth authentic jaw rattle!)
+      const ex = proj < 0 ? seg.x1 : seg.x2;
+      const ez = proj < 0 ? seg.z1 : seg.z2;
+      // Knuckle center sits slightly inside the rubber cushion behind the nose corner
+      const kx = ex - seg.nx * JAW_KNUCKLE_RADIUS;
+      const kz = ez - seg.nz * JAW_KNUCKLE_RADIUS;
+
+      const dx = b.x - kx;
+      const dz = b.z - kz;
+      const distSq = dx * dx + dz * dz;
+      const minDist = BALL_RADIUS + JAW_KNUCKLE_RADIUS;
+
+      if (distSq < minDist * minDist && distSq > 1e-10) {
+        const dist = Math.sqrt(distSq);
+        const nx = dx / dist;
+        const nz = dz / dist;
+
+        // Separate ball cleanly from jaw knuckle
+        const pen = minDist - dist;
+        b.x += nx * pen;
+        b.z += nz * pen;
+
+        const vn = b.vx * nx + b.vz * nz;
+        if (vn < 0) {
+          const impact = -vn;
+          maxImpact = Math.max(maxImpact, impact);
+          b.vx -= (1 + CUSHION_RESTITUTION * 0.92) * vn * nx;
+          b.vz -= (1 + CUSHION_RESTITUTION * 0.92) * vn * nz;
+          b.wy *= 0.7;
+          collided = true;
+        }
+      }
+    }
+  }
+
+  if (collided && maxImpact > 0.04) {
+    if (summary && summary.firstHitColor !== null) {
+      summary.anyRailAfterContact = true;
+    }
+    callbacks?.onCushionCollision?.(maxImpact, b);
+  }
 }
 
 export function stepPhysics(
@@ -206,24 +290,20 @@ export function stepPhysics(
   callbacks?: PhysicsCallbacks
 ): boolean {
   let anyMoving = false;
-  const minX = -TABLE_HALF_LEN + BALL_RADIUS;
-  const maxX = TABLE_HALF_LEN - BALL_RADIUS;
-  const minZ = -TABLE_HALF_WID + BALL_RADIUS;
-  const maxZ = TABLE_HALF_WID - BALL_RADIUS;
   const minDist = BALL_DIAMETER;
   const minDistSq = minDist * minDist;
 
-  // 1. Integrate motion, spin, cloth friction & massé swerve
+  // 1. Integrate motion, spin, cloth friction & massé curve
   for (const b of balls) {
     if (b.potted) continue;
 
-    // Vertical gravity (for slight jump shots)
+    // Vertical gravity (for slight jump/hop shots)
     if (b.y > 0 || b.vy > 0) {
       b.vy -= GRAVITY * dt;
       b.y += b.vy * dt;
       if (b.y <= 0) {
         b.y = 0;
-        b.vy = Math.abs(b.vy) > 0.16 ? -b.vy * 0.36 : 0;
+        b.vy = Math.abs(b.vy) > 0.14 ? -b.vy * 0.34 : 0;
       }
     }
 
@@ -243,15 +323,14 @@ export function stepPhysics(
     anyMoving = true;
 
     if (onCloth) {
-      // Relative slip velocity of the bottom contact point of the ball against the cloth
-      // v_contact = v_center + w x (0, -R, 0)
-      // (wx, wy, wz) x (0, -R, 0) = (wz*R, 0, -wx*R)
+      // Bottom contact point relative slip velocity against baize:
+      // v_contact = v_center + w x (0, -R, 0) = (vx + wz*R, 0, vz - wx*R)
       const relX = b.vx + b.wz * BALL_RADIUS;
       const relZ = b.vz - b.wx * BALL_RADIUS;
       const relSpeed = Math.hypot(relX, relZ);
 
-      if (relSpeed > 0.018) {
-        // Sliding phase: strong cloth friction pulls contact point toward pure rolling
+      if (relSpeed > 0.015) {
+        // Sliding phase: friction brings contact slip toward pure rolling
         const decel = MU_SLIDE * GRAVITY;
         const ux = relX / relSpeed;
         const uz = relZ / relSpeed;
@@ -260,20 +339,21 @@ export function stepPhysics(
         b.vx -= ux * impulse;
         b.vz -= uz * impulse;
 
-        // Spin evolves toward rolling (factor 5/2 for solid sphere)
+        // Exact solid-sphere torque update (5 / 2R)
         const angImpulse = (2.5 * impulse) / BALL_RADIUS;
-        b.wx += uz * angImpulse * 0.85;
-        b.wz -= ux * angImpulse * 0.85;
+        b.wx += uz * angImpulse;
+        b.wz -= ux * angImpulse;
 
-        // Extra lateral massé/swerve curve proportional to vertical spin * elevation tilt
-        // Cross product between horizontal spin axis and cloth normal curves ball smoothly
-        const horizSpin = Math.hypot(b.wx, b.wz);
-        if (horizSpin > 1 && Math.abs(b.wy) > 0.1) {
-          const curveAx = (b.wz * 0.0 + (-b.wz)) * 0.0; // kept for clarity below
-          void curveAx;
-          const swerveScale = MASSE_CURVE_GAIN * dt;
-          b.vx += -uz * Math.sign(b.wy) * Math.min(1, horizSpin / 80) * swerveScale * 0.35;
-          b.vz += ux * Math.sign(b.wy) * Math.min(1, horizSpin / 80) * swerveScale * 0.35;
+        // Authentic lateral massé curve when tilted spin disagrees with rolling direction
+        if (Math.abs(b.wy) > 0.2 && relSpeed > 0.04) {
+          const curveGain = MASSE_CURVE_GAIN * Math.min(1, Math.abs(b.wy) / 30) * dt;
+          const dirX = b.vx / Math.max(0.05, speed);
+          const dirZ = b.vz / Math.max(0.05, speed);
+          // Perpendicular swerve direction driven by side English sign
+          const sideSign = Math.sign(b.wy);
+          const masséScale = Math.min(1.5, relSpeed / 1.2);
+          b.vx += -dirZ * sideSign * curveGain * masséScale * 0.45;
+          b.vz += dirX * sideSign * curveGain * masséScale * 0.45;
         }
       } else {
         // Pure rolling phase
@@ -284,14 +364,14 @@ export function stepPhysics(
           b.vx *= ratio;
           b.vz *= ratio;
         }
-        // Keep angular velocity synced with rolling
+        // Keep angular velocity cleanly matched to rolling
         b.wx = b.vz / BALL_RADIUS;
         b.wz = -b.vx / BALL_RADIUS;
       }
 
       // Decay vertical-axis side English (wy)
       if (Math.abs(b.wy) > 0.001) {
-        const wyDecel = MU_SPIN_DECAY * dt * 32;
+        const wyDecel = MU_SPIN_DECAY * dt * 28;
         if (Math.abs(b.wy) <= wyDecel) b.wy = 0;
         else b.wy -= Math.sign(b.wy) * wyDecel;
       }
@@ -301,88 +381,38 @@ export function stepPhysics(
     b.z += b.vz * dt;
   }
 
-  // 2. Pocket capture checks
+  // 2. Pocket capture checks (clean pocket mouth & rear funnel)
   for (const b of balls) {
     if (b.potted) continue;
+    let pocketed = false;
     for (const p of POCKETS) {
       const dx = b.x - p.x;
       const dz = b.z - p.z;
       const d = Math.hypot(dx, dz);
-      if (d < p.captureRadius) {
-        // Slight magnetic drop when well inside mouth
-        if (d < p.captureRadius * 0.86 || b.y < 0.05) {
-          b.potted = true;
-          b.pocketId = p.id;
-          b.vx = 0;
-          b.vy = 0;
-          b.vz = 0;
-          b.wx = 0;
-          b.wy = 0;
-          b.wz = 0;
-          if (summary) {
-            if (b.color === 'cue') summary.cuePotted = true;
-            else summary.potted.push(b.color);
-          }
-          callbacks?.onPocket?.(b, p.id);
-          break;
+      // Capture inside pocket bowl OR if ball passed beyond the table rail edge near this pocket
+      const pastEdge = Math.abs(b.x) > TABLE_HALF_LEN + 0.012 || Math.abs(b.z) > TABLE_HALF_WID + 0.012;
+      if (d < p.captureRadius || (pastEdge && d < p.captureRadius * 1.45)) {
+        b.potted = true;
+        b.pocketId = p.id;
+        b.vx = 0;
+        b.vy = 0;
+        b.vz = 0;
+        b.wx = 0;
+        b.wy = 0;
+        b.wz = 0;
+        if (summary) {
+          if (b.color === 'cue') summary.cuePotted = true;
+          else summary.potted.push(b.color);
         }
+        callbacks?.onPocket?.(b, p.id);
+        pocketed = true;
+        break;
       }
     }
-  }
+    if (pocketed) continue;
 
-  // 3. Cushion rebounds (skip pocket mouth openings)
-  for (const b of balls) {
-    if (b.potted) continue;
-    let hitCushion = false;
-    let impactSpeed = 0;
-
-    if (b.x < minX && !isNearPocketMouth(b.x, b.z)) {
-      b.x = minX;
-      impactSpeed = Math.abs(b.vx);
-      b.vx = Math.abs(b.vx) * CUSHION_RESTITUTION;
-      // Side English shifts rebound angle along Z
-      b.vz += b.wy * BALL_RADIUS * SIDE_SPIN_CUSHION_FACTOR;
-      b.wy *= 0.62;
-      hitCushion = true;
-    } else if (b.x > maxX && !isNearPocketMouth(b.x, b.z)) {
-      b.x = maxX;
-      impactSpeed = Math.abs(b.vx);
-      b.vx = -Math.abs(b.vx) * CUSHION_RESTITUTION;
-      b.vz -= b.wy * BALL_RADIUS * SIDE_SPIN_CUSHION_FACTOR;
-      b.wy *= 0.62;
-      hitCushion = true;
-    }
-
-    if (b.z < minZ && !isNearPocketMouth(b.x, b.z)) {
-      b.z = minZ;
-      impactSpeed = Math.max(impactSpeed, Math.abs(b.vz));
-      b.vz = Math.abs(b.vz) * CUSHION_RESTITUTION;
-      b.vx -= b.wy * BALL_RADIUS * SIDE_SPIN_CUSHION_FACTOR;
-      b.wy *= 0.62;
-      hitCushion = true;
-    } else if (b.z > maxZ && !isNearPocketMouth(b.x, b.z)) {
-      b.z = maxZ;
-      impactSpeed = Math.max(impactSpeed, Math.abs(b.vz));
-      b.vz = -Math.abs(b.vz) * CUSHION_RESTITUTION;
-      b.vx += b.wy * BALL_RADIUS * SIDE_SPIN_CUSHION_FACTOR;
-      b.wy *= 0.62;
-      hitCushion = true;
-    }
-
-    // Clamp loose edge escapes (rounded jaw safety)
-    const hardLimitX = TABLE_HALF_LEN + 0.04;
-    const hardLimitZ = TABLE_HALF_WID + 0.04;
-    if (b.x < -hardLimitX) { b.x = -hardLimitX; b.vx = Math.abs(b.vx) * 0.5; }
-    if (b.x > hardLimitX) { b.x = hardLimitX; b.vx = -Math.abs(b.vx) * 0.5; }
-    if (b.z < -hardLimitZ) { b.z = -hardLimitZ; b.vz = Math.abs(b.vz) * 0.5; }
-    if (b.z > hardLimitZ) { b.z = hardLimitZ; b.vz = -Math.abs(b.vz) * 0.5; }
-
-    if (hitCushion && impactSpeed > 0.05) {
-      if (summary && summary.firstHitColor !== null) {
-        summary.anyRailAfterContact = true;
-      }
-      callbacks?.onCushionCollision?.(impactSpeed, b);
-    }
+    // 3. Exact straight rail + pocket jaw knuckle collisions
+    resolveCushionCollisions(b, summary, callbacks);
   }
 
   // 4. Ball-to-ball elastic collisions with friction throw & spin transfer
@@ -392,8 +422,7 @@ export function stepPhysics(
     for (let j = i + 1; j < balls.length; j++) {
       const b = balls[j];
       if (b.potted) continue;
-      const dy = Math.abs(a.y - b.y);
-      if (dy > BALL_DIAMETER * 0.9) continue;
+      if (Math.abs(a.y - b.y) > BALL_DIAMETER * 0.9) continue;
 
       const dx = b.x - a.x;
       const dz = b.z - a.z;
@@ -404,7 +433,7 @@ export function stepPhysics(
       const nx = dx / dist;
       const nz = dz / dist;
 
-      // Separate overlap
+      // Separate overlap symmetrically
       const overlap = (minDist - dist) * 0.5;
       a.x -= nx * overlap;
       a.z -= nz * overlap;
@@ -421,7 +450,7 @@ export function stepPhysics(
         else if (b.color === 'cue') summary.firstHitColor = a.color;
       }
 
-      const impulse = ((1 + BALL_RESTITUTION) * velAlongNormal) * 0.5;
+      const impulse = (1 + BALL_RESTITUTION) * velAlongNormal * 0.5;
       a.vx -= impulse * nx;
       a.vz -= impulse * nz;
       b.vx += impulse * nx;
@@ -431,16 +460,16 @@ export function stepPhysics(
       const tx = -nz;
       const tz = nx;
       const velAlongTangent = rvx * tx + rvz * tz;
-      const throwImpulse = velAlongTangent * BALL_FRICTION_THROW + ((a.wy - b.wy) * BALL_RADIUS * 0.045);
+      const throwImpulse = velAlongTangent * BALL_FRICTION_THROW + (a.wy - b.wy) * BALL_RADIUS * 0.04;
       a.vx -= throwImpulse * tx;
       a.vz -= throwImpulse * tz;
       b.vx += throwImpulse * tx;
       b.vz += throwImpulse * tz;
 
-      // Transfer slight opposite side English on collision
-      const avgWy = (a.wy + b.wy) * 0.14;
-      a.wy -= avgWy;
-      b.wy -= avgWy;
+      // Slight opposite side-spin gear transfer
+      const transfer = (a.wy - b.wy) * 0.12;
+      a.wy -= transfer;
+      b.wy += transfer;
 
       callbacks?.onBallCollision?.(velAlongNormal, a, b);
     }
@@ -450,8 +479,8 @@ export function stepPhysics(
 }
 
 /**
- * Predicts the REAL curved trajectory of the cue ball including spin & massé elevation,
- * plus the ghost-ball impact point, object-ball path, and post-impact cue deflection.
+ * Predicts the real curved trajectory of the cue ball including spin & massé elevation,
+ * cushion bounces, ghost-ball impact point, object-ball path, and post-impact cue deflection.
  */
 export function predictShot(
   balls: BallState[],
@@ -472,10 +501,10 @@ export function predictShot(
     };
   }
 
-  // Use a realistic preview power floor so the guideline stays visible even on gentle shots
+  // Use preview power floor so guidelines remain clear even at low charge
   const previewShot: ShotInput = {
     ...shot,
-    power: Math.max(0.28, shot.power),
+    power: Math.max(0.32, shot.power),
   };
   applyCueStrike(cue, previewShot);
 
@@ -498,7 +527,7 @@ export function predictShot(
     shotWasElevated: shot.elevationDeg > 2,
   };
 
-  const maxSteps = 520;
+  const maxSteps = 560;
   for (let s = 0; s < maxSteps; s++) {
     const moving = stepPhysics(simBalls, PHYSICS_DT, summary, {
       onBallCollision: (_spd, a, b) => {
@@ -530,7 +559,7 @@ export function predictShot(
           objectPath.push({ x: hitBallRef.x, y: hitBallRef.y + BALL_RADIUS, z: hitBallRef.z });
         }
       }
-      if (postSteps > 110) break;
+      if (postSteps > 120) break;
     }
 
     if (!moving) break;

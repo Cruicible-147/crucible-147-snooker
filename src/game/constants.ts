@@ -7,10 +7,11 @@ export const TABLE_HALF_LEN = TABLE_LENGTH / 2; // 1.7845
 export const TABLE_HALF_WID = TABLE_WIDTH / 2;  // 0.889
 
 // Cushion & frame dimensions
-export const CUSHION_HEIGHT = 0.037;
-export const CUSHION_WIDTH = 0.055;
-export const FRAME_WIDTH = 0.14;
-export const FRAME_HEIGHT = 0.052;
+export const CUSHION_HEIGHT = 0.038;
+export const CUSHION_WIDTH = 0.056;
+export const FRAME_WIDTH = 0.145;
+export const FRAME_HEIGHT = 0.054;
+export const TABLE_HEIGHT = 0.82; // floor to slate surface (table legs drop to -TABLE_HEIGHT)
 
 // Ball dimensions (official 52.5mm diameter)
 export const BALL_RADIUS = 0.02625;
@@ -21,11 +22,12 @@ export const BALL_MASS = 0.142;
 export const BAULK_X = -TABLE_HALF_LEN + 0.737; // -1.0475
 export const D_RADIUS = 0.292;
 
-// Pocket geometry
-export const CORNER_POCKET_RADIUS = 0.064;
-export const MIDDLE_POCKET_RADIUS = 0.062;
-export const CORNER_MOUTH_HALF = 0.066;
-export const MIDDLE_MOUTH_HALF = 0.063;
+// Pocket geometry (shared single source of truth for physics + 3D mesh!)
+export const CORNER_GAP = 0.082; // distance from table corner along each rail to jaw nose
+export const MIDDLE_GAP = 0.066; // half-opening of middle pocket along side rail
+export const JAW_KNUCKLE_RADIUS = 0.011;
+export const CORNER_POCKET_RADIUS = 0.068;
+export const MIDDLE_POCKET_RADIUS = 0.064;
 
 export interface PocketDef {
   id: string;
@@ -36,12 +38,84 @@ export interface PocketDef {
 }
 
 export const POCKETS: PocketDef[] = [
-  { id: 'bl', x: -TABLE_HALF_LEN - 0.015, z: -TABLE_HALF_WID - 0.015, captureRadius: CORNER_POCKET_RADIUS, isMiddle: false },
-  { id: 'br', x: -TABLE_HALF_LEN - 0.015, z: TABLE_HALF_WID + 0.015, captureRadius: CORNER_POCKET_RADIUS, isMiddle: false },
-  { id: 'ml', x: 0, z: -TABLE_HALF_WID - 0.022, captureRadius: MIDDLE_POCKET_RADIUS, isMiddle: true },
-  { id: 'mr', x: 0, z: TABLE_HALF_WID + 0.022, captureRadius: MIDDLE_POCKET_RADIUS, isMiddle: true },
-  { id: 'tl', x: TABLE_HALF_LEN + 0.015, z: -TABLE_HALF_WID - 0.015, captureRadius: CORNER_POCKET_RADIUS, isMiddle: false },
-  { id: 'tr', x: TABLE_HALF_LEN + 0.015, z: TABLE_HALF_WID + 0.015, captureRadius: CORNER_POCKET_RADIUS, isMiddle: false },
+  { id: 'bl', x: -TABLE_HALF_LEN - 0.024, z: -TABLE_HALF_WID - 0.024, captureRadius: CORNER_POCKET_RADIUS, isMiddle: false },
+  { id: 'br', x: -TABLE_HALF_LEN - 0.024, z: TABLE_HALF_WID + 0.024, captureRadius: CORNER_POCKET_RADIUS, isMiddle: false },
+  { id: 'ml', x: 0, z: -TABLE_HALF_WID - 0.038, captureRadius: MIDDLE_POCKET_RADIUS, isMiddle: true },
+  { id: 'mr', x: 0, z: TABLE_HALF_WID + 0.038, captureRadius: MIDDLE_POCKET_RADIUS, isMiddle: true },
+  { id: 'tl', x: TABLE_HALF_LEN + 0.024, z: -TABLE_HALF_WID - 0.024, captureRadius: CORNER_POCKET_RADIUS, isMiddle: false },
+  { id: 'tr', x: TABLE_HALF_LEN + 0.024, z: TABLE_HALF_WID + 0.024, captureRadius: CORNER_POCKET_RADIUS, isMiddle: false },
+];
+
+export interface CushionSegment {
+  id: string;
+  x1: number;
+  z1: number;
+  x2: number;
+  z2: number;
+  nx: number; // inward unit normal X (pointing onto playing bed)
+  nz: number; // inward unit normal Z (pointing onto playing bed)
+}
+
+// 6 straight inner cushion rubber faces (exact shared geometry for physics & 3D rendering)
+export const CUSHION_SEGMENTS: CushionSegment[] = [
+  // North (-Z) side rail, west & east halves
+  {
+    id: 'north-west',
+    x1: -TABLE_HALF_LEN + CORNER_GAP,
+    z1: -TABLE_HALF_WID,
+    x2: -MIDDLE_GAP,
+    z2: -TABLE_HALF_WID,
+    nx: 0,
+    nz: 1,
+  },
+  {
+    id: 'north-east',
+    x1: MIDDLE_GAP,
+    z1: -TABLE_HALF_WID,
+    x2: TABLE_HALF_LEN - CORNER_GAP,
+    z2: -TABLE_HALF_WID,
+    nx: 0,
+    nz: 1,
+  },
+  // South (+Z) side rail, west & east halves
+  {
+    id: 'south-west',
+    x1: -TABLE_HALF_LEN + CORNER_GAP,
+    z1: TABLE_HALF_WID,
+    x2: -MIDDLE_GAP,
+    z2: TABLE_HALF_WID,
+    nx: 0,
+    nz: -1,
+  },
+  {
+    id: 'south-east',
+    x1: MIDDLE_GAP,
+    z1: TABLE_HALF_WID,
+    x2: TABLE_HALF_LEN - CORNER_GAP,
+    z2: TABLE_HALF_WID,
+    nx: 0,
+    nz: -1,
+  },
+  // West (-X, Baulk) end cushion
+  {
+    id: 'west-baulk',
+    x1: -TABLE_HALF_LEN,
+    z1: -TABLE_HALF_WID + CORNER_GAP,
+    x2: -TABLE_HALF_LEN,
+    z2: TABLE_HALF_WID - CORNER_GAP,
+    nx: 1,
+    nz: 0,
+  },
+  // East (+X, Black) end cushion
+  {
+    id: 'east-black',
+    x1: TABLE_HALF_LEN,
+    z1: -TABLE_HALF_WID + CORNER_GAP,
+    x2: TABLE_HALF_LEN,
+    z2: TABLE_HALF_WID - CORNER_GAP,
+    nx: -1,
+    nz: 0,
+  },
 ];
 
 // Official color spots
@@ -50,8 +124,8 @@ export const SPOTS: Record<Exclude<BallColorName, 'cue' | 'red'>, { x: number; z
   green:  { x: BAULK_X, z: -D_RADIUS },
   brown:  { x: BAULK_X, z: 0 },
   blue:   { x: 0, z: 0 },
-  pink:   { x: TABLE_HALF_LEN * 0.5, z: 0 }, // 0.89225
-  black:  { x: TABLE_HALF_LEN - 0.324, z: 0 }, // 1.4605
+  pink:   { x: TABLE_HALF_LEN * 0.5, z: 0 },
+  black:  { x: TABLE_HALF_LEN - 0.324, z: 0 },
 };
 
 export const COLOR_ORDER: Array<Exclude<BallColorName, 'cue' | 'red'>> = [
@@ -74,15 +148,16 @@ export const BALL_VALUES: Record<BallColorName, number> = {
   black: 7,
 };
 
+// Rich Aramith Pro-Cup tournament phenolic colors
 export const BALL_HEX: Record<BallColorName, string> = {
-  cue: '#f6f3ea',
-  red: '#b91c1c',
-  yellow: '#eab308',
-  green: '#15803d',
-  brown: '#7c4324',
-  blue: '#1d4ed8',
-  pink: '#ec4899',
-  black: '#161618',
+  cue: '#f7f2e7',
+  red: '#b8111b',
+  yellow: '#f2bd11',
+  green: '#0b7038',
+  brown: '#733819',
+  blue: '#1049c7',
+  pink: '#ea5f9a',
+  black: '#111214',
 };
 
 export const BALL_LABELS: Record<BallColorName, string> = {
@@ -100,15 +175,15 @@ export const BALL_LABELS: Record<BallColorName, string> = {
 export const PHYSICS_DT = 1 / 240;
 export const GRAVITY = 9.81;
 export const MAX_SHOT_SPEED = 5.4; // m/s (strong break speed)
-export const MIN_SHOT_SPEED = 0.25;
-export const MU_SLIDE = 0.21;      // cloth sliding friction
-export const MU_ROLL = 0.0115;     // cloth rolling deceleration
-export const MU_SPIN_DECAY = 1.45; // vertical-axis side spin decay
-export const BALL_RESTITUTION = 0.945;
-export const CUSHION_RESTITUTION = 0.79;
-export const BALL_FRICTION_THROW = 0.055;
-export const SIDE_SPIN_CUSHION_FACTOR = 0.34;
-export const MASSE_CURVE_GAIN = 0.26; // turns tilted spin into lateral curve acceleration
-export const SLEEP_SPEED = 0.012;
-export const SLEEP_SPIN = 0.25;
+export const MIN_SHOT_SPEED = 0.24;
+export const MU_SLIDE = 0.20;      // cloth sliding friction
+export const MU_ROLL = 0.011;      // cloth rolling deceleration
+export const MU_SPIN_DECAY = 1.35; // vertical-axis side spin decay
+export const BALL_RESTITUTION = 0.95;
+export const CUSHION_RESTITUTION = 0.82; // crisp lively snooker rail rebound
+export const BALL_FRICTION_THROW = 0.048;
+export const SIDE_SPIN_CUSHION_FACTOR = 0.28;
+export const MASSE_CURVE_GAIN = 0.34;
+export const SLEEP_SPEED = 0.011;
+export const SLEEP_SPIN = 0.22;
 export const MISS_CAP = 3;
