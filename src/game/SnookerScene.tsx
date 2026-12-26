@@ -33,6 +33,7 @@ interface SnookerSceneProps {
   cueStrikeAnimRef: React.MutableRefObject<{ active: boolean; startTime: number; power: number }>;
   ballInHand: boolean;
   freePlacement: boolean;
+  isSimulating?: boolean;
   camResetToken?: number;
   onCameraViewChange?: (label: string | null) => void;
   onAimDrag: (deltaRad: number) => void;
@@ -353,6 +354,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
   cueStrikeAnimRef,
   ballInHand,
   freePlacement,
+  isSimulating = false,
   camResetToken = 0,
   onCameraViewChange,
   onAimDrag,
@@ -368,6 +370,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     cuePullPower,
     ballInHand,
     freePlacement,
+    isSimulating,
     camResetToken,
     onCameraViewChange,
     onAimDrag,
@@ -381,6 +384,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     cuePullPower,
     ballInHand,
     freePlacement,
+    isSimulating,
     camResetToken,
     onCameraViewChange,
     onAimDrag,
@@ -693,22 +697,59 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       });
     });
 
-    // Pocket bowls, brass pocket plates & dark leather drop nets
-    const wellMat = new THREE.MeshBasicMaterial({ color: '#090909' });
-    const leatherMat = new THREE.MeshStandardMaterial({ color: '#24140c', roughness: 0.75 });
+    // Authentic tournament snooker pockets (no ugly floating gold rings!)
+    // Deep matte black drop wells + flush outer dark-leather lips + hanging cord nets
+    const wellMat = new THREE.MeshBasicMaterial({ color: '#050505' });
+    const leatherRimMat = new THREE.MeshStandardMaterial({
+      color: '#1e1410',
+      roughness: 0.72,
+      metalness: 0.06,
+    });
+    const leatherNetMat = new THREE.MeshStandardMaterial({
+      color: '#2c1c14',
+      roughness: 0.85,
+      metalness: 0.0,
+    });
+    const antiqueBronzeMat = new THREE.MeshStandardMaterial({
+      color: '#6b532b',
+      metalness: 0.65,
+      roughness: 0.45,
+    });
+
     POCKETS.forEach((p) => {
       const r = p.isMiddle ? MIDDLE_POCKET_RADIUS : CORNER_POCKET_RADIUS;
-      const well = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.96, r * 0.78, 0.1, 24), wellMat);
-      well.position.set(p.x, -0.04, p.z);
+
+      // Deep dark recessed pocket bowl slightly below playing bed
+      const well = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.98, r * 0.76, 0.14, 24), wellMat);
+      well.position.set(p.x, -0.072, p.z);
       scene.add(well);
 
-      const collar = new THREE.Mesh(new THREE.TorusGeometry(r * 1.12, 0.015, 12, 28), brassMat);
-      collar.rotation.x = Math.PI / 2;
-      collar.position.set(p.x, FRAME_HEIGHT - 0.01, p.z);
-      scene.add(collar);
+      // Flush dark leather half-arc backing lip around the OUTSIDE of the pocket only
+      const outwardAngle = p.isMiddle
+        ? p.z < 0 ? -Math.PI / 2 : Math.PI / 2
+        : Math.atan2(p.z, p.x);
 
-      const net = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.85, r * 0.55, 0.18, 16), leatherMat);
-      net.position.set(p.x, -0.15, p.z);
+      const leatherArc = new THREE.Mesh(
+        new THREE.CylinderGeometry(r * 1.18, r * 1.12, FRAME_HEIGHT - 0.008, 20, 1, true, -Math.PI * 0.52, Math.PI * 1.04),
+        leatherRimMat
+      );
+      leatherArc.rotation.y = -outwardAngle + Math.PI / 2;
+      leatherArc.position.set(p.x, (FRAME_HEIGHT - 0.008) * 0.5 - 0.014, p.z);
+      scene.add(leatherArc);
+
+      // Subtle flat flush antique-bronze cap plate seated right into the wooden rail top
+      const capPlate = new THREE.Mesh(
+        new THREE.RingGeometry(r * 0.98, r * 1.32, 22, 1, -Math.PI * 0.48, Math.PI * 0.96),
+        antiqueBronzeMat
+      );
+      capPlate.rotation.x = -Math.PI / 2;
+      capPlate.rotation.z = -outwardAngle;
+      capPlate.position.set(p.x, FRAME_HEIGHT - 0.0095, p.z);
+      scene.add(capPlate);
+
+      // Soft dark leather/cord pocket net tucked cleanly underneath the apron
+      const net = new THREE.Mesh(new THREE.CylinderGeometry(r * 0.84, r * 0.52, 0.18, 16), leatherNetMat);
+      net.position.set(p.x, -0.17, p.z);
       scene.add(net);
     });
 
@@ -999,6 +1040,10 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     let lastPointerY = 0;
     let viewTilt = 0; // -1 = Wide Table (photo-3), 0 = Low Aim (photo-1), +1 = Higher Lateral Aim (photo-2)
     let lastSeenResetToken = propsRef.current.camResetToken;
+    let wasSimulating = false;
+    let trackedObjId: string | null = null;
+    const trackedLastPos = new THREE.Vector3(0, 0, 0);
+    const trackedVelDir = new THREE.Vector3(1, 0, 0);
     let lastTapTime = 0;
     let labelClearTimer: number | null = null;
 
@@ -1252,16 +1297,92 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         (postCueStub.material as THREE.MeshBasicMaterial).opacity = isShort ? 0.2 : 0.65;
       }
 
+      // Detect shot start / end for post-shot object-ball tracking camera
+      const simNow = Boolean(propsRef.current.isSimulating);
+      if (simNow && !wasSimulating) {
+        trackedObjId = null;
+        trackedVelDir.set(Math.cos(sIn.aimAngle), 0, Math.sin(sIn.aimAngle));
+      }
+      wasSimulating = simNow;
+
       // Reset camera tilt back to crisp Low Aim view whenever a new turn starts
       if (propsRef.current.camResetToken !== lastSeenResetToken) {
         lastSeenResetToken = propsRef.current.camResetToken;
         viewTilt = 0;
       }
 
-      // --- CAMERA FRAMING (Matches Snooker Stars live TV sight-line + vertical pull/push!) ---
+      // --- CAMERA FRAMING (Matches Snooker Stars live TV sight-line + object-ball shot follow!) ---
+      let camLerpPos = 0.14;
+      let camLerpLook = 0.18;
+
       if (cMode === 'OVERHEAD') {
         desiredPos.set(0, 4.18, 0.01);
         desiredLook.set(0, 0, 0);
+      } else if (simNow) {
+        // Count moving object balls (non-cue) to detect impact vs full-pack break scatter
+        let movingNonCue = 0;
+        let fastestObj: BallState | null = null;
+        let fastestSpd = 0.05;
+        for (const b of balls) {
+          if (b.color === 'cue' || b.potted) continue;
+          const sp = Math.hypot(b.vx, b.vz);
+          if (sp > 0.06) {
+            movingNonCue++;
+            if (sp > fastestSpd) {
+              fastestSpd = sp;
+              fastestObj = b;
+            }
+          }
+        }
+
+        // Lock onto the first object ball struck!
+        if (!trackedObjId && fastestObj) {
+          trackedObjId = fastestObj.id;
+          trackedLastPos.set(fastestObj.x, 0.02, fastestObj.z);
+        }
+
+        const trackedBall = trackedObjId ? balls.find((b) => b.id === trackedObjId) : null;
+
+        if (movingNonCue >= 4) {
+          // Big break / cluster scatter: lift into dramatic broadcast wide shot over table center
+          desiredPos.set(0, 1.98, 2.45);
+          desiredLook.set(0.35, 0.02, 0);
+          camLerpPos = 0.055;
+          camLerpLook = 0.08;
+        } else if (trackedBall) {
+          if (!trackedBall.potted) {
+            trackedLastPos.set(trackedBall.x, 0.02, trackedBall.z);
+            const sp = Math.hypot(trackedBall.vx, trackedBall.vz);
+            if (sp > 0.06) {
+              trackedVelDir.set(trackedBall.vx / sp, 0, trackedBall.vz / sp);
+            }
+          }
+          // Ride smoothly behind & slightly above the object ball path watching it head for the pocket!
+          desiredPos.set(
+            trackedLastPos.x - trackedVelDir.x * 1.48,
+            0.88,
+            trackedLastPos.z - trackedVelDir.z * 1.48
+          );
+          desiredLook.set(
+            trackedLastPos.x + trackedVelDir.x * 0.45,
+            0.02,
+            trackedLastPos.z + trackedVelDir.z * 0.45
+          );
+          camLerpPos = 0.075;
+          camLerpLook = 0.11;
+        } else if (cue && !cue.potted) {
+          // Before contact: smoothly watch the cue ball travel down the shot line
+          const dirX = Math.cos(sIn.aimAngle);
+          const dirZ = Math.sin(sIn.aimAngle);
+          desiredPos.set(cue.x - dirX * 1.55, 0.72, cue.z - dirZ * 1.55);
+          desiredLook.set(cue.x + dirX * 0.75, 0.02, cue.z + dirZ * 0.75);
+          camLerpPos = 0.09;
+          camLerpLook = 0.12;
+        } else {
+          desiredPos.set(-2.4, 1.55, 1.2);
+          desiredLook.set(0.2, 0.02, 0);
+          camLerpPos = 0.06;
+        }
       } else if (cMode === 'MASSE' && cue && !cue.potted) {
         const dirX = Math.cos(sIn.aimAngle);
         const dirZ = Math.sin(sIn.aimAngle);
@@ -1283,12 +1404,10 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         const elevLift = (sIn.elevationDeg / 82) * 0.56;
 
         if (viewTilt >= 0) {
-          // Pull DOWN (0 -> +1): smoothly rise to a slightly higher & subtly lateral angle
-          // (makes judging cut angles, pockets, and contact points effortless — matches photo-2!)
           const t = viewTilt;
           const distBack = 1.38 + t * 0.26 + basePull;
           const height = 0.49 + t * 0.34 + elevLift;
-          const lateralOffset = t * 0.30; // slight shift to peer cleanly past cue stick
+          const lateralOffset = t * 0.30;
           desiredPos.set(
             cue.x - dirX * distBack + rightX * lateralOffset,
             height,
@@ -1300,9 +1419,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
             cue.z + dirZ * (0.92 + t * 0.10)
           );
         } else {
-          // Push UP (0 -> -1): smoothly widen up & back to see the entire 12ft table
-          // (matches photo-3 wide overview!)
-          const t = -viewTilt; // 0 -> 1
+          const t = -viewTilt;
           const distBack = 1.38 + t * 1.62 + basePull;
           const height = 0.49 + t * 1.46 + elevLift;
           desiredPos.set(
@@ -1310,7 +1427,6 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
             height,
             cue.z - dirZ * distBack
           );
-          // Blend look target gently toward table center (0, 0, 0) for panoramic table framing
           const aimLookX = cue.x + dirX * 0.92;
           const aimLookZ = cue.z + dirZ * 0.92;
           desiredLook.set(
@@ -1329,9 +1445,8 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       desiredPos.z = Math.max(-3.32, Math.min(3.32, desiredPos.z));
       desiredPos.y = Math.min(2.42, desiredPos.y);
 
-      // Snappier, less floaty camera follow while keeping smooth motion
-      camPos.lerp(desiredPos, 0.14);
-      camLook.lerp(desiredLook, 0.18);
+      camPos.lerp(desiredPos, camLerpPos);
+      camLook.lerp(desiredLook, camLerpLook);
       camera.position.copy(camPos);
       camera.lookAt(camLook);
 

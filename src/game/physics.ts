@@ -11,6 +11,7 @@ import {
   GRAVITY,
   JAW_KNUCKLE_RADIUS,
   MAX_SHOT_SPEED,
+  MAX_SPIN_RAD_S,
   MIN_SHOT_SPEED,
   MU_ROLL,
   MU_SLIDE,
@@ -148,41 +149,44 @@ export function applyCueStrike(cue: BallState, shot: ShotInput): void {
   const dirX = Math.cos(shot.aimAngle);
   const dirZ = Math.sin(shot.aimAngle);
 
+  // Smooth realistic human tip offset (prevents miscue-level 5,000 RPM explosions!)
   const cosE = Math.cos(elevRad);
   const sinE = Math.sin(elevRad);
-  const horizFactor = 0.28 + 0.72 * cosE;
+  const horizFactor = 0.36 + 0.64 * cosE;
   const v0 = speed * horizFactor;
 
   cue.vx = dirX * v0;
   cue.vz = dirZ * v0;
 
-  // Slight hop on steep elevation with firm stroke
-  if (shot.elevationDeg >= 40 && power >= 0.5 && shot.spinY > -0.3) {
-    cue.vy = Math.min(0.55, sinE * power * 0.55);
+  // Subtle hop only on very steep elevation with firm stroke
+  if (shot.elevationDeg >= 48 && power >= 0.58 && shot.spinY > -0.25) {
+    cue.vy = Math.min(0.38, sinE * power * 0.38);
   } else {
     cue.vy = 0;
   }
 
-  // Rigid-body sphere impulse: omega = (5 / 2) * (offset / R^2) * v
-  // With max practical chalked tip offset = 0.68 * R -> max spin factor = 1.70 * v / R
-  const tipOffset = 0.68;
-  const maxSpinFactor = 2.5 * tipOffset; // 1.70
-  const baseRoll = speed / BALL_RADIUS;
+  // Base rolling angular speed tied to v0 (never unscaled speed!)
+  const baseRoll = v0 / BALL_RADIUS;
 
-  // Vertical tip offset: +1 = full topspin (follow), 0 = center/stun, -1 = full backspin (screw)
-  const fwdSpin = shot.spinY * maxSpinFactor * baseRoll * (0.45 + 0.55 * cosE);
-  // Horizontal tip offset: +1 = right English, -1 = left English
-  const sideSpin = shot.spinX * maxSpinFactor * baseRoll;
+  // Vertical tip offset: +1 = smooth follow (~1.18x natural roll), 0 = center/stun, -1 = controlled screw (~-1.22x)
+  const fwdSpinFactor = shot.spinY >= 0 ? 1.18 : 1.24;
+  const fwdSpin = Math.max(-MAX_SPIN_RAD_S, Math.min(MAX_SPIN_RAD_S, shot.spinY * fwdSpinFactor * baseRoll * (0.55 + 0.45 * cosE)));
+
+  // Horizontal side English capped at realistic human ceiling
+  const sideSpin = Math.max(-MAX_SPIN_RAD_S, Math.min(MAX_SPIN_RAD_S, shot.spinX * 1.15 * baseRoll));
 
   // Forward roll axis: moving along +X gives wz = -v/R, moving along +Z gives wx = +v/R
   cue.wx = dirZ * fwdSpin;
   cue.wz = -dirX * fwdSpin;
 
-  // Tilted cue splits side spin into:
-  // 1) Vertical-axis English (wy) that throws off cushions
-  // 2) Horizontal swerve axis aligned with aim direction (dirX, dirZ) that creates true curved massé!
-  cue.wy = sideSpin * (0.35 + 0.65 * cosE);
-  const swerveSpin = sideSpin * sinE * 1.45;
+  // Side English (wy) for subtle smooth running/check side off cushions
+  cue.wy = sideSpin * (0.45 + 0.55 * cosE);
+
+  // Swerve / Massé horizontal spin axis:
+  // - Dead-zero on level shots (0–4°) so side English does NOT misalign your aim!
+  // - Gentle curve at low elevation, smooth dramatic curve on true massé (40°–82°)!
+  const swerveBlend = shot.elevationDeg <= 4 ? 0 : Math.pow(sinE, 1.55);
+  const swerveSpin = Math.max(-MAX_SPIN_RAD_S * 0.9, Math.min(MAX_SPIN_RAD_S * 0.9, sideSpin * swerveBlend * 0.68));
   cue.wx += dirX * swerveSpin;
   cue.wz += dirZ * swerveSpin;
 }
@@ -226,24 +230,38 @@ function resolveCushionCollisions(
         const vn = b.vx * seg.nx + b.vz * seg.nz;
         if (vn < 0) {
           const impact = -vn;
+          const preSpeed = Math.hypot(b.vx, b.vz);
           maxImpact = Math.max(maxImpact, impact);
           // Tangent unit vector along rail face
           const tx = -seg.nz;
           const tz = seg.nx;
           const vt = b.vx * tx + b.vz * tz;
 
-          // Reflect normal velocity with lively snooker restitution
+          // Reflect normal velocity with smooth snooker rubber restitution
           const newVn = impact * CUSHION_RESTITUTION;
 
-          // Running / check side spin effect scaled cleanly by impact speed (prevents low-speed jitter!)
-          const spinEffect = Math.min(1, impact / 0.75) * b.wy * BALL_RADIUS * SIDE_SPIN_CUSHION_FACTOR;
-          const newVt = vt * 0.96 - spinEffect;
+          // Smooth, bounded side-spin running/check angle shift (never launches faster than arriving!)
+          const maxSpinDelta = Math.max(0.08, preSpeed * 0.28);
+          const rawSpinDelta =
+            Math.min(1, impact / 0.8) * b.wy * BALL_RADIUS * SIDE_SPIN_CUSHION_FACTOR;
+          const spinEffect = Math.max(-maxSpinDelta, Math.min(maxSpinDelta, rawSpinDelta));
+          const newVt = vt * 0.90 - spinEffect;
 
-          b.vx = seg.nx * newVn + tx * newVt;
-          b.vz = seg.nz * newVn + tz * newVt;
+          let outVx = seg.nx * newVn + tx * newVt;
+          let outVz = seg.nz * newVn + tz * newVt;
 
-          // Cushion absorbs part of side English and adds tiny cloth-matching roll
-          b.wy *= 0.62;
+          // Strict energy-dissipation guarantee: cushion bounces ALWAYS lose speed smoothly
+          const postSpeed = Math.hypot(outVx, outVz);
+          const maxPostSpeed = preSpeed * 0.88;
+          if (postSpeed > maxPostSpeed && postSpeed > 1e-6) {
+            const scale = maxPostSpeed / postSpeed;
+            outVx *= scale;
+            outVz *= scale;
+          }
+
+          b.vx = outVx;
+          b.vz = outVz;
+          b.wy *= 0.55;
           collided = true;
         }
       }
@@ -457,14 +475,14 @@ export function stepPhysics(
       const tx = -nz;
       const tz = nx;
       const velAlongTangent = rvx * tx + rvz * tz;
-      const throwImpulse = velAlongTangent * BALL_FRICTION_THROW + (a.wy - b.wy) * BALL_RADIUS * 0.04;
+      const throwImpulse = velAlongTangent * BALL_FRICTION_THROW + (a.wy - b.wy) * BALL_RADIUS * 0.014;
       a.vx -= throwImpulse * tx;
       a.vz -= throwImpulse * tz;
       b.vx += throwImpulse * tx;
       b.vz += throwImpulse * tz;
 
-      // Slight opposite side-spin gear transfer
-      const transfer = (a.wy - b.wy) * 0.12;
+      // Subtle opposite side-spin gear transfer
+      const transfer = (a.wy - b.wy) * 0.08;
       a.wy -= transfer;
       b.wy += transfer;
 

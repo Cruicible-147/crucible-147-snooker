@@ -632,6 +632,7 @@ export function App() {
         cueStrikeAnimRef={cueStrikeAnimRef}
         ballInHand={frame.phase === 'BALL_IN_HAND' && isLocalTurn}
         freePlacement={freePlacement}
+        isSimulating={frame.phase === 'SIMULATING'}
         camResetToken={camResetToken}
         onCameraViewChange={setCameraViewLabel}
         onAimDrag={handleAimDrag}
