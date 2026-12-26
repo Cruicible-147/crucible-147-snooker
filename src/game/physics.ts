@@ -10,7 +10,6 @@ import {
   D_RADIUS,
   GRAVITY,
   JAW_KNUCKLE_RADIUS,
-  MASSE_CURVE_GAIN,
   MAX_SHOT_SPEED,
   MIN_SHOT_SPEED,
   MU_ROLL,
@@ -163,18 +162,26 @@ export function applyCueStrike(cue: BallState, shot: ShotInput): void {
     cue.vy = 0;
   }
 
-  // Off-center tip strike angular velocity
-  const spinScale = (speed / BALL_RADIUS) * 0.65;
-  const fwdSpin = shot.spinY * spinScale * (0.45 + 0.55 * cosE); // top (+)/back (-)
-  const sideSpin = shot.spinX * spinScale;                        // right (+)/left (-)
+  // Rigid-body sphere impulse: omega = (5 / 2) * (offset / R^2) * v
+  // With max practical chalked tip offset = 0.68 * R -> max spin factor = 1.70 * v / R
+  const tipOffset = 0.68;
+  const maxSpinFactor = 2.5 * tipOffset; // 1.70
+  const baseRoll = speed / BALL_RADIUS;
 
-  // Forward roll axis: vx -> wz = -vx/R, vz -> wx = +vz/R
+  // Vertical tip offset: +1 = full topspin (follow), 0 = center/stun, -1 = full backspin (screw)
+  const fwdSpin = shot.spinY * maxSpinFactor * baseRoll * (0.45 + 0.55 * cosE);
+  // Horizontal tip offset: +1 = right English, -1 = left English
+  const sideSpin = shot.spinX * maxSpinFactor * baseRoll;
+
+  // Forward roll axis: moving along +X gives wz = -v/R, moving along +Z gives wx = +v/R
   cue.wx = dirZ * fwdSpin;
   cue.wz = -dirX * fwdSpin;
 
-  // Side English (wy) + tilted swerve axis aligned with aim direction for massé curve
-  cue.wy = sideSpin * (0.38 + 0.62 * cosE);
-  const swerveSpin = sideSpin * sinE * 2.25;
+  // Tilted cue splits side spin into:
+  // 1) Vertical-axis English (wy) that throws off cushions
+  // 2) Horizontal swerve axis aligned with aim direction (dirX, dirZ) that creates true curved massé!
+  cue.wy = sideSpin * (0.35 + 0.65 * cosE);
+  const swerveSpin = sideSpin * sinE * 1.45;
   cue.wx += dirX * swerveSpin;
   cue.wz += dirZ * swerveSpin;
 }
@@ -340,21 +347,10 @@ export function stepPhysics(
         b.vz -= uz * impulse;
 
         // Exact solid-sphere torque update (5 / 2R)
+        // Automatically produces stun, screw back, follow, AND true curved massé swerve!
         const angImpulse = (2.5 * impulse) / BALL_RADIUS;
         b.wx += uz * angImpulse;
         b.wz -= ux * angImpulse;
-
-        // Authentic lateral massé curve when tilted spin disagrees with rolling direction
-        if (Math.abs(b.wy) > 0.2 && relSpeed > 0.04) {
-          const curveGain = MASSE_CURVE_GAIN * Math.min(1, Math.abs(b.wy) / 30) * dt;
-          const dirX = b.vx / Math.max(0.05, speed);
-          const dirZ = b.vz / Math.max(0.05, speed);
-          // Perpendicular swerve direction driven by side English sign
-          const sideSign = Math.sign(b.wy);
-          const masséScale = Math.min(1.5, relSpeed / 1.2);
-          b.vx += -dirZ * sideSign * curveGain * masséScale * 0.45;
-          b.vz += dirX * sideSign * curveGain * masséScale * 0.45;
-        }
       } else {
         // Pure rolling phase
         if (speed > 0.0001) {
@@ -527,8 +523,18 @@ export function predictShot(
     shotWasElevated: shot.elevationDeg > 2,
   };
 
-  const maxSteps = 560;
+  // Compact Snooker Stars-style guideline caps (clean, readable, never cluttered!)
+  const MAX_CUE_GUIDE_DIST = 1.05;   // max distance if aiming into open space
+  const MAX_OBJECT_STUB_DIST = 0.25; // crisp ~4.8 ball-diameter object-ball line (doesn't touch pocket)
+  const MAX_POST_CUE_DIST = 0.19;    // short crisp white-ball departure stub
+  let cueTravelDist = 0;
+  let objectStubDist = 0;
+  let postCueDist = 0;
+
+  const maxSteps = 420;
   for (let s = 0; s < maxSteps; s++) {
+    const prevCueX = cue.x;
+    const prevCueZ = cue.z;
     const moving = stepPhysics(simBalls, PHYSICS_DT, summary, {
       onBallCollision: (_spd, a, b) => {
         if (hitBallId === null && (a.color === 'cue' || b.color === 'cue')) {
@@ -544,22 +550,29 @@ export function predictShot(
     });
 
     if (hitBallId === null) {
-      if (s % 3 === 0) {
+      cueTravelDist += Math.hypot(cue.x - prevCueX, cue.z - prevCueZ);
+      if (s % 2 === 0) {
         cuePath.push({ x: cue.x, y: cue.y + BALL_RADIUS, z: cue.z });
       }
-      if (cue.potted) break;
+      if (cue.potted || cueTravelDist >= MAX_CUE_GUIDE_DIST) break;
     } else {
       postSteps++;
-      if (postSteps % 3 === 0) {
-        if (!cue.potted) {
+      const hitBallRef = hitBallIndex >= 0 ? simBalls[hitBallIndex] : null;
+      if (postSteps % 2 === 0) {
+        if (!cue.potted && postCueDist < MAX_POST_CUE_DIST) {
+          const lastP = postCuePath[postCuePath.length - 1];
+          const segD = lastP ? Math.hypot(cue.x - lastP.x, cue.z - lastP.z) : 0;
+          postCueDist += segD;
           postCuePath.push({ x: cue.x, y: cue.y + BALL_RADIUS, z: cue.z });
         }
-        const hitBallRef = hitBallIndex >= 0 ? simBalls[hitBallIndex] : null;
-        if (hitBallRef && !hitBallRef.potted) {
+        if (hitBallRef && !hitBallRef.potted && objectStubDist < MAX_OBJECT_STUB_DIST) {
+          const lastO = objectPath[objectPath.length - 1];
+          const segO = lastO ? Math.hypot(hitBallRef.x - lastO.x, hitBallRef.z - lastO.z) : 0;
+          objectStubDist += segO;
           objectPath.push({ x: hitBallRef.x, y: hitBallRef.y + BALL_RADIUS, z: hitBallRef.z });
         }
       }
-      if (postSteps > 120) break;
+      if ((objectStubDist >= MAX_OBJECT_STUB_DIST && postCueDist >= MAX_POST_CUE_DIST) || postSteps > 75) break;
     }
 
     if (!moving) break;

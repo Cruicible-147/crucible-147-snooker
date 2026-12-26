@@ -90,28 +90,31 @@ export function chooseBotShot(frame: FrameState, difficulty: BotDifficulty): Sho
           aimAngle: angle,
           power: idealPower,
           spinX: 0,
-          spinY: difficulty === 'PRO' && alignment > 0.7 ? 0.25 : 0,
+          // Avoid following straight in-off the pocket on dead-straight pots; slight stun holds cue ball safe!
+          spinY: difficulty === 'PRO' ? (alignment > 0.92 ? -0.35 : 0) : 0,
           elevationDeg: 0,
         };
       }
     }
   }
 
-  // Fallback safety / escape shot toward nearest legal target
+  // Fallback safety / escape shot: prefer an unobstructed legal ball before blind hitting
   if (!bestShot) {
-    let nearest = targets[0];
-    let nearestDist = Infinity;
+    let chosen = targets[0];
+    let bestSafetyDist = Infinity;
     for (const t of targets) {
-      const d = Math.hypot(t.x - cue.x, t.z - cue.z);
-      if (d < nearestDist) {
-        nearestDist = d;
-        nearest = t;
+      const clear = isPathClear(frame.balls, cue.x, cue.z, t.x, t.z, new Set([cue.id, t.id]));
+      const d = Math.hypot(t.x - cue.x, t.z - cue.z) + (clear ? 0 : 10);
+      if (d < bestSafetyDist) {
+        bestSafetyDist = d;
+        chosen = t;
       }
     }
-    const angle = Math.atan2(nearest.z - cue.z, nearest.x - cue.x);
+    const dReal = Math.hypot(chosen.x - cue.x, chosen.z - cue.z);
+    const angle = Math.atan2(chosen.z - cue.z, chosen.x - cue.x);
     bestShot = {
       aimAngle: angle,
-      power: Math.min(0.55, Math.max(0.28, 0.22 + nearestDist * 0.14)),
+      power: Math.min(0.55, Math.max(0.28, 0.22 + dReal * 0.14)),
       spinX: 0,
       spinY: 0,
       elevationDeg: 0,

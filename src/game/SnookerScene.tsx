@@ -43,11 +43,11 @@ function createBaizeTexture(): THREE.CanvasTexture {
   canvas.height = 512;
   const ctx = canvas.getContext('2d')!;
 
-  // Rich tournament British Strachan green baize
+  // Rich, velvety Strachan No.10 British Snooker green (deep enough that white aiming beams pop!)
   const grad = ctx.createRadialGradient(512, 256, 40, 512, 256, 620);
-  grad.addColorStop(0, '#1a8b4e');
-  grad.addColorStop(0.62, '#116e3b');
-  grad.addColorStop(1, '#0b4e29');
+  grad.addColorStop(0, '#14703f');
+  grad.addColorStop(0.6, '#0d542e');
+  grad.addColorStop(1, '#083a1f');
   ctx.fillStyle = grad;
   ctx.fillRect(0, 0, canvas.width, canvas.height);
 
@@ -394,7 +394,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     renderer.shadowMap.enabled = true;
     renderer.shadowMap.type = THREE.PCFSoftShadowMap;
     renderer.toneMapping = THREE.ACESFilmicToneMapping;
-    renderer.toneMappingExposure = 1.24;
+    renderer.toneMappingExposure = 0.94;
     container.appendChild(renderer.domElement);
 
     // Real studio environment reflections for glossy Aramith balls & brass!
@@ -407,16 +407,16 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       40
     );
 
-    // --- WARM REAL SNOOKER HALL LIGHTING ---
-    const ambient = new THREE.AmbientLight('#f7ead7', 0.62);
+    // --- CALIBRATED WARM BRITISH SNOOKER HALL LIGHTING (no glare washout!) ---
+    const ambient = new THREE.AmbientLight('#f0e2ce', 0.25);
     scene.add(ambient);
 
-    const hemi = new THREE.HemisphereLight('#fff4e0', '#4d2b1c', 0.72);
+    const hemi = new THREE.HemisphereLight('#f5ecde', '#3d2216', 0.34);
     scene.add(hemi);
 
-    // Overhead canopy pool of bright warm light (single crisp shadow caster for smooth 60fps)
-    const canopySpot = new THREE.SpotLight('#fff6e0', 22, 16, Math.PI * 0.54, 0.52, 0.95);
-    canopySpot.position.set(0, 2.35, 0);
+    // Overhead canopy pool of balanced soft light across the baize
+    const canopySpot = new THREE.SpotLight('#fff6e5', 6.8, 16, Math.PI * 0.58, 0.85, 1.35);
+    canopySpot.position.set(0, 2.55, 0);
     canopySpot.target.position.set(0, 0, 0);
     canopySpot.castShadow = true;
     canopySpot.shadow.mapSize.set(1024, 1024);
@@ -447,12 +447,12 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       backplate.position.set(sx, sy - 0.08, sz);
       scene.add(backplate);
     });
-    // Two balanced warm ambient room fill lights (fast 60fps on mobile + desktop)
-    const warmFillNorth = new THREE.PointLight('#ffd28a', 10, 14, 1.3);
-    warmFillNorth.position.set(0, 1.9, -2.6);
+    // Gentle warm ambient room fill lighting walls & carpet without washing out green baize
+    const warmFillNorth = new THREE.PointLight('#ffd28a', 2.9, 14, 1.5);
+    warmFillNorth.position.set(0, 1.9, -2.75);
     scene.add(warmFillNorth);
-    const warmFillSouth = new THREE.PointLight('#ffd28a', 10, 14, 1.3);
-    warmFillSouth.position.set(0, 1.9, 2.6);
+    const warmFillSouth = new THREE.PointLight('#ffd28a', 2.9, 14, 1.5);
+    warmFillSouth.position.set(0, 1.9, 2.75);
     scene.add(warmFillSouth);
 
     // --- ROOM ARCHITECTURE ---
@@ -570,19 +570,21 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
       metalness: 0.08,
     });
     const cushionMat = new THREE.MeshStandardMaterial({
-      color: '#116b3a',
-      roughness: 0.82,
-      metalness: 0.02,
+      color: '#0d562f',
+      roughness: 0.92,
+      metalness: 0.0,
+      envMapIntensity: 0.2,
     });
 
-    // Baize playing surface
+    // Baize playing surface (matte wool nap so aiming guidelines pop sharply!)
     const baizeTex = createBaizeTexture();
     const tablePlane = new THREE.Mesh(
       new THREE.PlaneGeometry(TABLE_LENGTH + 0.04, TABLE_WIDTH + 0.04),
       new THREE.MeshStandardMaterial({
         map: baizeTex,
-        roughness: 0.86,
-        metalness: 0.02,
+        roughness: 0.96,
+        metalness: 0.0,
+        envMapIntensity: 0.16,
       })
     );
     tablePlane.rotation.x = -Math.PI / 2;
@@ -849,31 +851,108 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     cuePivot.add(cueElevPivot);
     scene.add(cuePivot);
 
-    // Aiming Guidelines
-    const makeLine = (color: string, opacity = 0.94) => {
+    // --- SNOOKER STARS-STYLE CRISP 3D TAPERED AIMING RIBBONS ---
+    const createRibbonMesh = (color: string, opacity: number) => {
       const geo = new THREE.BufferGeometry();
-      const mat = new THREE.LineBasicMaterial({ color, transparent: true, opacity });
-      return new THREE.Line(geo, mat);
+      const mat = new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      });
+      const mesh = new THREE.Mesh(geo, mat);
+      mesh.renderOrder = 3;
+      return mesh;
     };
-    const cueLine = makeLine('#fef9c3', 0.96);
-    const objectLine = makeLine('#ffffff', 0.92);
-    const postCueLine = makeLine('#38bdf8', 0.78);
-    scene.add(cueLine, objectLine, postCueLine);
+
+    const updateRibbon = (
+      mesh: THREE.Mesh,
+      pts: { x: number; y: number; z: number }[],
+      startHalfW: number,
+      endHalfW: number,
+      yLift: number
+    ) => {
+      if (pts.length < 2) {
+        mesh.visible = false;
+        return;
+      }
+      const n = pts.length;
+      const positions = new Float32Array(n * 2 * 3);
+      for (let i = 0; i < n; i++) {
+        const t = i / (n - 1);
+        const hw = startHalfW + (endHalfW - startHalfW) * t;
+        const pPrev = pts[Math.max(0, i - 1)];
+        const pNext = pts[Math.min(n - 1, i + 1)];
+        let tx = pNext.x - pPrev.x;
+        let tz = pNext.z - pPrev.z;
+        const tLen = Math.hypot(tx, tz) || 1;
+        tx /= tLen;
+        tz /= tLen;
+        // Perpendicular unit vector on XZ plane
+        const nx = -tz;
+        const nz = tx;
+        const base = i * 6;
+        positions[base + 0] = pts[i].x + nx * hw;
+        positions[base + 1] = yLift;
+        positions[base + 2] = pts[i].z + nz * hw;
+        positions[base + 3] = pts[i].x - nx * hw;
+        positions[base + 4] = yLift;
+        positions[base + 5] = pts[i].z - nz * hw;
+      }
+      const indices: number[] = [];
+      for (let i = 0; i < n - 1; i++) {
+        const a = i * 2;
+        const b = a + 1;
+        const c = a + 2;
+        const d = a + 3;
+        indices.push(a, c, b, b, c, d);
+      }
+      mesh.geometry.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+      mesh.geometry.setIndex(indices);
+      mesh.geometry.computeBoundingSphere();
+      mesh.visible = true;
+    };
+
+    // Main translucent tapered lane (ball-width at cue ball -> refined width at ghost ball)
+    const cueBeam = createRibbonMesh('#f8fafc', 0.34);
+    // Crisp bright center spine line inside the beam (super readable on mobile & desktop)
+    const cueSpine = createRibbonMesh('#ffffff', 0.72);
+    // Short crisp object-ball departure stub (never stretches all the way into the pocket!)
+    const objectStub = createRibbonMesh('#ffffff', 0.85);
+    // Short subtle post-impact cue-ball departure stub
+    const postCueStub = createRibbonMesh('#7dd3fc', 0.65);
+    scene.add(cueBeam, cueSpine, objectStub, postCueStub);
 
     const ghostRing = new THREE.Mesh(
-      new THREE.RingGeometry(BALL_RADIUS * 0.86, BALL_RADIUS * 1.12, 28),
-      new THREE.MeshBasicMaterial({ color: '#ffffff', side: THREE.DoubleSide, transparent: true, opacity: 0.9 })
+      new THREE.RingGeometry(BALL_RADIUS * 0.82, BALL_RADIUS * 1.12, 32),
+      new THREE.MeshBasicMaterial({
+        color: '#ffffff',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.92,
+        depthWrite: false,
+      })
     );
     ghostRing.rotation.x = -Math.PI / 2;
+    ghostRing.renderOrder = 4;
     ghostRing.visible = false;
     scene.add(ghostRing);
 
-    const ghostSphere = new THREE.Mesh(
-      new THREE.SphereGeometry(BALL_RADIUS * 0.98, 20, 14),
-      new THREE.MeshBasicMaterial({ color: '#ffffff', transparent: true, opacity: 0.16, wireframe: true })
+    const ghostDot = new THREE.Mesh(
+      new THREE.CircleGeometry(BALL_RADIUS * 0.22, 16),
+      new THREE.MeshBasicMaterial({
+        color: '#ffffff',
+        side: THREE.DoubleSide,
+        transparent: true,
+        opacity: 0.75,
+        depthWrite: false,
+      })
     );
-    ghostSphere.visible = false;
-    scene.add(ghostSphere);
+    ghostDot.rotation.x = -Math.PI / 2;
+    ghostDot.renderOrder = 4;
+    ghostDot.visible = false;
+    scene.add(ghostDot);
 
     // Camera smoothing state
     const camPos = new THREE.Vector3(-2.95, 1.05, 0.15);
@@ -1020,38 +1099,54 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         cueGroup.position.x = -pullback;
       }
 
-      // Update Curved Guidelines
+      // Update Compact Snooker Stars-Style Curved Aiming Ribbons
       const showGuidesNow = showG && !strikeAnim.active && pred.cuePath.length > 1;
-      cueLine.visible = showGuidesNow;
-      objectLine.visible = showGuidesNow && pred.objectPath.length > 1;
-      postCueLine.visible = showGuidesNow && pred.postCuePath.length > 1;
-      ghostRing.visible = showGuidesNow && pred.impactPoint !== null;
-      ghostSphere.visible = showGuidesNow && pred.impactPoint !== null;
-
-      if (showGuidesNow) {
-        const toVecs = (pts: { x: number; y: number; z: number }[]) =>
-          pts.map((p) => new THREE.Vector3(p.x, p.y, p.z));
-        cueLine.geometry.setFromPoints(toVecs(pred.cuePath));
-        (cueLine.material as THREE.LineBasicMaterial).color.set(
-          pred.isLegalFirstHit ? (sIn.elevationDeg > 5 ? '#38bdf8' : '#fef9c3') : '#ef4444'
+      if (!showGuidesNow) {
+        cueBeam.visible = false;
+        cueSpine.visible = false;
+        objectStub.visible = false;
+        postCueStub.visible = false;
+        ghostRing.visible = false;
+        ghostDot.visible = false;
+      } else {
+        const isElevated = sIn.elevationDeg > 4;
+        const beamColor = !pred.isLegalFirstHit
+          ? '#ef4444'
+          : isElevated
+          ? '#7dd3fc'
+          : '#f8fafc';
+        (cueBeam.material as THREE.MeshBasicMaterial).color.set(beamColor);
+        (cueSpine.material as THREE.MeshBasicMaterial).color.set(
+          !pred.isLegalFirstHit ? '#fca5a5' : isElevated ? '#e0f2fe' : '#ffffff'
         );
 
+        // Soft ball-width tapered lane matching Snooker Stars screenshot!
+        updateRibbon(cueBeam, pred.cuePath, BALL_RADIUS * 0.92, BALL_RADIUS * 0.56, 0.0042);
+        updateRibbon(cueSpine, pred.cuePath, 0.0036, 0.0028, 0.0048);
+
         if (pred.impactPoint) {
-          ghostRing.position.set(pred.impactPoint.x, 0.004, pred.impactPoint.z);
-          ghostSphere.position.set(pred.impactPoint.x, BALL_RADIUS, pred.impactPoint.z);
+          ghostRing.visible = true;
+          ghostDot.visible = true;
+          ghostRing.position.set(pred.impactPoint.x, 0.0052, pred.impactPoint.z);
+          ghostDot.position.set(pred.impactPoint.x, 0.0054, pred.impactPoint.z);
           (ghostRing.material as THREE.MeshBasicMaterial).color.set(
-            pred.isLegalFirstHit ? '#f8fafc' : '#ef4444'
+            pred.isLegalFirstHit ? '#ffffff' : '#f87171'
           );
+          (ghostDot.material as THREE.MeshBasicMaterial).color.set(
+            pred.isLegalFirstHit ? '#ffffff' : '#ef4444'
+          );
+        } else {
+          ghostRing.visible = false;
+          ghostDot.visible = false;
         }
-        if (pred.objectPath.length > 1) {
-          objectLine.geometry.setFromPoints(toVecs(pred.objectPath));
-        }
-        if (pred.postCuePath.length > 1) {
-          postCueLine.geometry.setFromPoints(toVecs(pred.postCuePath));
-        }
+
+        // Short crisp object-ball departure stub (does not touch pocket!)
+        updateRibbon(objectStub, pred.objectPath, 0.0058, 0.0024, 0.0048);
+        // Short subtle white-ball departure stub
+        updateRibbon(postCueStub, pred.postCuePath, 0.0044, 0.0018, 0.0046);
       }
 
-      // --- CAMERA FRAMING (Always shows the 3D cue stick cleanly behind the cue ball!) ---
+      // --- CAMERA FRAMING (Matches Snooker Stars live TV sight-line + visible cue stick!) ---
       if (cMode === 'OVERHEAD') {
         desiredPos.set(0, 4.18, 0.01);
         desiredLook.set(0, 0, 0);
@@ -1061,26 +1156,20 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         const sideX = -dirZ;
         const sideZ = dirX;
         desiredPos.set(
-          cue.x - dirX * 0.85 + sideX * 0.88,
-          0.62 + (sIn.elevationDeg / 82) * 0.45,
-          cue.z - dirZ * 0.85 + sideZ * 0.88
+          cue.x - dirX * 0.82 + sideX * 0.82,
+          0.56 + (sIn.elevationDeg / 82) * 0.42,
+          cue.z - dirZ * 0.82 + sideZ * 0.82
         );
-        desiredLook.set(cue.x + dirX * 0.15, 0.14, cue.z + dirZ * 0.15);
+        desiredLook.set(cue.x + dirX * 0.18, 0.12, cue.z + dirZ * 0.18);
       } else if (cue && !cue.potted) {
-        // Player 3D view slightly further back & slightly raised so the ENTIRE cue stick,
-        // ferrule, chalk tip, cue ball spin dots, and curved guideline are unmistakably clear!
+        // Dramatic Snooker Stars live TV perspective: cue ball crisp in lower center,
+        // full tapered cue stick entering smoothly from bottom-center, crisp white aiming beam!
         const dirX = Math.cos(sIn.aimAngle);
         const dirZ = Math.sin(sIn.aimAngle);
-        const rightX = -dirZ;
-        const rightZ = dirX;
-        const distBack = 1.62 + livePull * 0.25 + (sIn.elevationDeg > 30 ? 0.25 : 0);
-        const height = 0.62 + (sIn.elevationDeg / 82) * 0.58;
-        desiredPos.set(
-          cue.x - dirX * distBack + rightX * 0.04,
-          height,
-          cue.z - dirZ * distBack + rightZ * 0.04
-        );
-        desiredLook.set(cue.x + dirX * 0.85, 0.02, cue.z + dirZ * 0.85);
+        const distBack = 1.38 + livePull * 0.24 + (sIn.elevationDeg > 30 ? 0.22 : 0);
+        const height = 0.49 + (sIn.elevationDeg / 82) * 0.56;
+        desiredPos.set(cue.x - dirX * distBack, height, cue.z - dirZ * distBack);
+        desiredLook.set(cue.x + dirX * 0.92, 0.02, cue.z + dirZ * 0.92);
       } else {
         desiredPos.set(-3.1, 1.45, 0);
         desiredLook.set(0.25, 0, 0);
