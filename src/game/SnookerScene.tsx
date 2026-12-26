@@ -33,6 +33,8 @@ interface SnookerSceneProps {
   cueStrikeAnimRef: React.MutableRefObject<{ active: boolean; startTime: number; power: number }>;
   ballInHand: boolean;
   freePlacement: boolean;
+  camResetToken?: number;
+  onCameraViewChange?: (label: string | null) => void;
   onAimDrag: (deltaRad: number) => void;
   onPlaceCueBall: (x: number, z: number) => void;
 }
@@ -351,6 +353,8 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
   cueStrikeAnimRef,
   ballInHand,
   freePlacement,
+  camResetToken = 0,
+  onCameraViewChange,
   onAimDrag,
   onPlaceCueBall,
 }) => {
@@ -364,6 +368,8 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     cuePullPower,
     ballInHand,
     freePlacement,
+    camResetToken,
+    onCameraViewChange,
     onAimDrag,
     onPlaceCueBall,
   });
@@ -375,6 +381,8 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     cuePullPower,
     ballInHand,
     freePlacement,
+    camResetToken,
+    onCameraViewChange,
     onAimDrag,
     onPlaceCueBall,
   };
@@ -976,11 +984,35 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
     const desiredPos = new THREE.Vector3();
     const desiredLook = new THREE.Vector3();
 
-    // Pointer interaction: smooth drag-to-place cue ball inside D OR drag to aim!
+    // Pointer interaction:
+    // - Drag cue ball (when in D / free placement) to place ball
+    // - Horizontal drag -> smooth velocity-adaptive fine aiming
+    // - Vertical drag DOWN -> slightly higher & lateral aiming view (easier cut angle!)
+    // - Vertical drag UP   -> wide elevated view of the whole table!
+    // - Double-tap / double-click -> reset back to low default aiming view
     const raycaster = new THREE.Raycaster();
     const tablePlaneMath = new THREE.Plane(new THREE.Vector3(0, 1, 0), 0);
-    let interactionMode: 'NONE' | 'AIM' | 'PLACE_CUE' = 'NONE';
+    let interactionMode: 'NONE' | 'PENDING' | 'AIM' | 'CAM_TILT' | 'PLACE_CUE' = 'NONE';
+    let startX = 0;
+    let startY = 0;
     let lastPointerX = 0;
+    let lastPointerY = 0;
+    let viewTilt = 0; // -1 = Wide Table (photo-3), 0 = Low Aim (photo-1), +1 = Higher Lateral Aim (photo-2)
+    let lastSeenResetToken = propsRef.current.camResetToken;
+    let lastTapTime = 0;
+    let labelClearTimer: number | null = null;
+
+    const showViewLabel = (tilt: number, holdMs = 1100) => {
+      const cb = propsRef.current.onCameraViewChange;
+      if (!cb) return;
+      const label =
+        tilt > 0.25 ? 'Elevated Angle' : tilt < -0.28 ? 'Wide Table View' : 'Low Aim View';
+      cb(label);
+      if (labelClearTimer !== null) window.clearTimeout(labelClearTimer);
+      labelClearTimer = window.setTimeout(() => {
+        propsRef.current.onCameraViewChange?.(null);
+      }, holdMs);
+    };
 
     const getTablePoint = (clientX: number, clientY: number): THREE.Vector3 | null => {
       const rect = renderer.domElement.getBoundingClientRect();
@@ -1001,7 +1033,6 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         if (pt && cue && !cue.potted) {
           const distToCue = Math.hypot(pt.x - cue.x, pt.z - cue.z);
           const insideDClick = pt.x <= BAULK_X + 0.05 && Math.hypot(pt.x - BAULK_X, pt.z) <= D_RADIUS + 0.08;
-          // Grab cue ball (or tap inside D during ball-in-hand) to smoothly drag position!
           if (fp || distToCue < 0.14 || (bih && insideDClick)) {
             interactionMode = 'PLACE_CUE';
             placeCb(pt.x, pt.z);
@@ -1010,8 +1041,20 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
           }
         }
       }
-      interactionMode = 'AIM';
+
+      // Quick double-tap resets vertical camera angle back to crisp Low Aim view
+      const nowMs = performance.now();
+      if (nowMs - lastTapTime < 280 && Math.abs(viewTilt) > 0.12) {
+        viewTilt = 0;
+        showViewLabel(0, 900);
+      }
+      lastTapTime = nowMs;
+
+      interactionMode = 'PENDING';
+      startX = e.clientX;
+      startY = e.clientY;
       lastPointerX = e.clientX;
+      lastPointerY = e.clientY;
       renderer.domElement.setPointerCapture(e.pointerId);
     };
 
@@ -1021,14 +1064,37 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         if (pt) propsRef.current.onPlaceCueBall(pt.x, pt.z);
         return;
       }
+
+      const dx = e.clientX - lastPointerX;
+      const dy = e.clientY - lastPointerY;
+      lastPointerX = e.clientX;
+      lastPointerY = e.clientY;
+
+      if (interactionMode === 'PENDING') {
+        const totalDx = e.clientX - startX;
+        const totalDy = e.clientY - startY;
+        if (Math.hypot(totalDx, totalDy) < 6) return;
+        // Lock cleanly into vertical camera tilt OR horizontal aim so they never fight!
+        if (
+          propsRef.current.cameraMode === 'PLAYER' &&
+          Math.abs(totalDy) > Math.abs(totalDx) * 1.15
+        ) {
+          interactionMode = 'CAM_TILT';
+        } else {
+          interactionMode = 'AIM';
+        }
+      }
+
+      if (interactionMode === 'CAM_TILT') {
+        // Pull DOWN (dy > 0) -> +1 (slightly higher & lateral aiming view)
+        // Push UP   (dy < 0) -> -1 (wide overview of the whole table)
+        viewTilt = Math.max(-1, Math.min(1, viewTilt + dy * 0.0068));
+        showViewLabel(viewTilt, 1000);
+        return;
+      }
+
       if (interactionMode === 'AIM') {
-        const dx = e.clientX - lastPointerX;
-        lastPointerX = e.clientX;
         const absDx = Math.abs(dx);
-        // Smooth velocity-adaptive aiming curve:
-        // - Tiny slow drag (<= 2px): ultra-fine ~0.00048 rad/px (0.027°/px) to sink long pots!
-        // - Medium drag (~6px): smooth ~0.0014 rad/px
-        // - Fast swipe (>= 18px): ramps smoothly up to ~0.0036 rad/px to turn around quickly
         const t = Math.min(1, Math.max(0, (absDx - 1.5) / 16));
         const baseMin = propsRef.current.cameraMode === 'OVERHEAD' ? 0.00065 : 0.00048;
         const baseMax = propsRef.current.cameraMode === 'OVERHEAD' ? 0.0042 : 0.0034;
@@ -1186,7 +1252,13 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         (postCueStub.material as THREE.MeshBasicMaterial).opacity = isShort ? 0.2 : 0.65;
       }
 
-      // --- CAMERA FRAMING (Matches Snooker Stars live TV sight-line + visible cue stick!) ---
+      // Reset camera tilt back to crisp Low Aim view whenever a new turn starts
+      if (propsRef.current.camResetToken !== lastSeenResetToken) {
+        lastSeenResetToken = propsRef.current.camResetToken;
+        viewTilt = 0;
+      }
+
+      // --- CAMERA FRAMING (Matches Snooker Stars live TV sight-line + vertical pull/push!) ---
       if (cMode === 'OVERHEAD') {
         desiredPos.set(0, 4.18, 0.01);
         desiredLook.set(0, 0, 0);
@@ -1202,18 +1274,60 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
         );
         desiredLook.set(cue.x + dirX * 0.18, 0.12, cue.z + dirZ * 0.18);
       } else if (cue && !cue.potted) {
-        // Dramatic Snooker Stars live TV perspective: cue ball crisp in lower center,
-        // full tapered cue stick entering smoothly from bottom-center, crisp white aiming beam!
         const dirX = Math.cos(sIn.aimAngle);
         const dirZ = Math.sin(sIn.aimAngle);
-        const distBack = 1.38 + livePull * 0.24 + (sIn.elevationDeg > 30 ? 0.22 : 0);
-        const height = 0.49 + (sIn.elevationDeg / 82) * 0.56;
-        desiredPos.set(cue.x - dirX * distBack, height, cue.z - dirZ * distBack);
-        desiredLook.set(cue.x + dirX * 0.92, 0.02, cue.z + dirZ * 0.92);
+        const rightX = -dirZ;
+        const rightZ = dirX;
+
+        const basePull = livePull * 0.24 + (sIn.elevationDeg > 30 ? 0.22 : 0);
+        const elevLift = (sIn.elevationDeg / 82) * 0.56;
+
+        if (viewTilt >= 0) {
+          // Pull DOWN (0 -> +1): smoothly rise to a slightly higher & subtly lateral angle
+          // (makes judging cut angles, pockets, and contact points effortless — matches photo-2!)
+          const t = viewTilt;
+          const distBack = 1.38 + t * 0.26 + basePull;
+          const height = 0.49 + t * 0.34 + elevLift;
+          const lateralOffset = t * 0.30; // slight shift to peer cleanly past cue stick
+          desiredPos.set(
+            cue.x - dirX * distBack + rightX * lateralOffset,
+            height,
+            cue.z - dirZ * distBack + rightZ * lateralOffset
+          );
+          desiredLook.set(
+            cue.x + dirX * (0.92 + t * 0.10),
+            0.02,
+            cue.z + dirZ * (0.92 + t * 0.10)
+          );
+        } else {
+          // Push UP (0 -> -1): smoothly widen up & back to see the entire 12ft table
+          // (matches photo-3 wide overview!)
+          const t = -viewTilt; // 0 -> 1
+          const distBack = 1.38 + t * 1.62 + basePull;
+          const height = 0.49 + t * 1.46 + elevLift;
+          desiredPos.set(
+            cue.x - dirX * distBack,
+            height,
+            cue.z - dirZ * distBack
+          );
+          // Blend look target gently toward table center (0, 0, 0) for panoramic table framing
+          const aimLookX = cue.x + dirX * 0.92;
+          const aimLookZ = cue.z + dirZ * 0.92;
+          desiredLook.set(
+            aimLookX * (1 - t * 0.72),
+            0.02,
+            aimLookZ * (1 - t * 0.72)
+          );
+        }
       } else {
         desiredPos.set(-3.1, 1.45, 0);
         desiredLook.set(0.25, 0, 0);
       }
+
+      // Clamp safely inside the snooker hall walls & ceiling so wide views never clip out
+      desiredPos.x = Math.max(-4.52, Math.min(4.52, desiredPos.x));
+      desiredPos.z = Math.max(-3.32, Math.min(3.32, desiredPos.z));
+      desiredPos.y = Math.min(2.42, desiredPos.y);
 
       // Snappier, less floaty camera follow while keeping smooth motion
       camPos.lerp(desiredPos, 0.14);
@@ -1228,6 +1342,7 @@ export const SnookerScene: React.FC<SnookerSceneProps> = ({
 
     return () => {
       cancelAnimationFrame(rafId);
+      if (labelClearTimer !== null) window.clearTimeout(labelClearTimer);
       window.removeEventListener('resize', onResize);
       renderer.domElement.removeEventListener('pointerdown', onPointerDown);
       renderer.domElement.removeEventListener('pointermove', onPointerMove);

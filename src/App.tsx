@@ -25,7 +25,7 @@ import { AimWheel } from './components/AimWheel';
 import { CuePowerControl } from './components/CuePowerControl';
 import { SpinElevationPad } from './components/SpinElevationPad';
 import { SnookerScene } from './game/SnookerScene';
-import { chooseBotShot } from './game/ai';
+import { chooseBotShot, getSuggestedAimAngle } from './game/ai';
 import { snookerAudio } from './game/audio';
 import { BALL_HEX, BALL_RADIUS, PHYSICS_DT, TABLE_HALF_LEN, TABLE_HALF_WID } from './game/constants';
 import {
@@ -74,11 +74,17 @@ export function App() {
   const [lastShotPower, setLastShotPower] = useState<number | null>(null);
   const [cameraMode, setCameraMode] = useState<CameraMode>('PLAYER');
   const [muted, setMuted] = useState(false);
-  const [showSpinPad, setShowSpinPad] = useState(true);
+  const [showSpinPad, setShowSpinPad] = useState(() =>
+    typeof window !== 'undefined' ? window.innerWidth >= 900 : false
+  );
+  const [camResetToken, setCamResetToken] = useState(0);
+  const [cameraViewLabel, setCameraViewLabel] = useState<string | null>(null);
   const [freePlacement, setFreePlacement] = useState(false);
   const [history, setHistory] = useState<HistorySnapshot[]>([]);
   const [showOnlineModal, setShowOnlineModal] = useState(false);
   const [selectedBotDiff, setSelectedBotDiff] = useState<BotDifficulty>('CLUB');
+  const prevPhaseRef = useRef(frame.phase);
+  const prevPlayerRef = useRef(frame.currentPlayer);
 
   // Online 1v1 (free WebRTC peer-to-peer room links)
   const [playerName, setPlayerName] = useState('Player');
@@ -455,6 +461,48 @@ export function App() {
     return () => window.clearTimeout(timer);
   }, [frame, executeShotInternal]);
 
+  // Smart turn-start camera alignment:
+  // Whenever a turn begins (new frame, after shot simulation, after bot, or after foul choice),
+  // automatically align the camera toward the highest-probability legal shot instead of staying
+  // stuck on the previous shot's angle (e.g., looking at an empty cushion!).
+  useEffect(() => {
+    const prevPhase = prevPhaseRef.current;
+    const prevPlayer = prevPlayerRef.current;
+    prevPhaseRef.current = frame.phase;
+    prevPlayerRef.current = frame.currentPlayer;
+
+    const myTurn =
+      frame.mode === 'ONLINE_1V1'
+        ? frame.currentPlayer === (netRole === 'HOST' ? 0 : 1)
+        : !(frame.mode === 'BOT' && frame.currentPlayer === 1);
+
+    const enteringPlay =
+      (frame.phase === 'AIMING' || frame.phase === 'BALL_IN_HAND') &&
+      (prevPhase !== frame.phase || prevPlayer !== frame.currentPlayer);
+
+    // Don't hijack aim when transitioning from BALL_IN_HAND -> AIMING (e.g. placing cue ball)
+    const comingFromTurnEnd =
+      prevPhase === 'MENU' ||
+      prevPhase === 'SIMULATING' ||
+      prevPhase === 'BOT_THINKING' ||
+      prevPhase === 'FOUL_CHOICE' ||
+      prevPhase === 'FRAME_OVER' ||
+      prevPlayer !== frame.currentPlayer;
+
+    if (myTurn && enteringPlay && comingFromTurnEnd) {
+      const smartAngle = getSuggestedAimAngle(frame);
+      setShotInput((prev) => ({
+        ...prev,
+        aimAngle: smartAngle,
+        // Reset accidental spin/elevation on new turns (keep in Practice so players can repeat drills)
+        spinX: frame.mode === 'PRACTICE' ? prev.spinX : 0,
+        spinY: frame.mode === 'PRACTICE' ? prev.spinY : 0,
+        elevationDeg: frame.mode === 'PRACTICE' ? prev.elevationDeg : 0,
+      }));
+      setCamResetToken((t) => t + 1);
+    }
+  }, [frame, netRole]);
+
   // Live curved trajectory prediction (includes spin, massé, cushion-stop, and live reach!)
   const prediction = useMemo(() => {
     if (frame.phase !== 'AIMING' && frame.phase !== 'BALL_IN_HAND') {
@@ -584,6 +632,8 @@ export function App() {
         cueStrikeAnimRef={cueStrikeAnimRef}
         ballInHand={frame.phase === 'BALL_IN_HAND' && isLocalTurn}
         freePlacement={freePlacement}
+        camResetToken={camResetToken}
+        onCameraViewChange={setCameraViewLabel}
         onAimDrag={handleAimDrag}
         onPlaceCueBall={handlePlaceCueBall}
       />
@@ -771,17 +821,63 @@ export function App() {
         </div>
       )}
 
-      {/* LEFT SIDE: Spin & Cue Elevation Angle Pad */}
-      {frame.phase !== 'MENU' && showSpinPad && (
+      {/* Subtle Camera View Mode Toast when dragging vertically */}
+      {frame.phase !== 'MENU' && cameraViewLabel && (
+        <div className="pointer-events-none fixed bottom-16 left-1/2 -translate-x-1/2 z-30">
+          <div className="bg-[#0b130e]/90 backdrop-blur-md border border-[#d4af37]/40 rounded-full px-3.5 py-1 text-[11px] font-semibold text-[#fff1c2] shadow-xl">
+            {cameraViewLabel} · Double-tap to reset
+          </div>
+        </div>
+      )}
+
+      {/* LEFT SIDE: Collapsible Cue Tip Spin & Elevation Angle Pad (compact cue-ball button on mobile!) */}
+      {frame.phase !== 'MENU' && (
         <div className="fixed left-3 bottom-20 sm:bottom-5 z-20">
-          <SpinElevationPad
-            spinX={shotInput.spinX}
-            spinY={shotInput.spinY}
-            elevationDeg={shotInput.elevationDeg}
-            onSpinChange={(spinX, spinY) => setShotInput((prev) => ({ ...prev, spinX, spinY }))}
-            onElevationChange={handleElevationChange}
-            disabled={!canShoot}
-          />
+          {showSpinPad ? (
+            <SpinElevationPad
+              spinX={shotInput.spinX}
+              spinY={shotInput.spinY}
+              elevationDeg={shotInput.elevationDeg}
+              onSpinChange={(spinX, spinY) => setShotInput((prev) => ({ ...prev, spinX, spinY }))}
+              onElevationChange={handleElevationChange}
+              onClose={() => setShowSpinPad(false)}
+              disabled={!canShoot}
+            />
+          ) : (
+            <button
+              type="button"
+              onClick={() => setShowSpinPad(true)}
+              className="relative w-14 h-14 sm:w-16 sm:h-16 rounded-full shadow-2xl border-2 border-[#d4af37]/55 hover:border-[#f0d16e] active:scale-95 transition cursor-pointer flex items-center justify-center"
+              style={{
+                background:
+                  'radial-gradient(circle at 34% 28%, #ffffff 0%, #f1ece1 45%, #c7beb0 82%, #7d766b 100%)',
+                boxShadow: 'inset 0 -4px 10px rgba(0,0,0,0.35), 0 6px 18px rgba(0,0,0,0.55)',
+              }}
+              title="Open Cue Tip Spin & Angle controls"
+              aria-label="Open Cue Tip Spin and Angle controls"
+            >
+              {/* Crosshair */}
+              <span className="absolute inset-x-2.5 top-1/2 h-px bg-black/15 -translate-y-1/2 pointer-events-none" />
+              <span className="absolute inset-y-2.5 left-1/2 w-px bg-black/15 -translate-x-1/2 pointer-events-none" />
+              {/* Live red tip offset dot */}
+              <span
+                className="absolute w-3 h-3 rounded-full bg-red-600 border-2 border-white shadow -translate-x-1/2 -translate-y-1/2 pointer-events-none"
+                style={{
+                  left: `${50 + shotInput.spinX * 32}%`,
+                  top: `${50 - shotInput.spinY * 32}%`,
+                }}
+              />
+              {/* Active elevation pill */}
+              {shotInput.elevationDeg > 0 && (
+                <span className="absolute -top-1.5 -right-1.5 px-1.5 py-0.5 rounded-full bg-sky-500 text-white text-[9px] font-bold shadow">
+                  {shotInput.elevationDeg}°
+                </span>
+              )}
+              <span className="absolute -bottom-5 text-[9px] font-bold uppercase tracking-[0.12em] text-[#fff1c2] bg-black/65 px-2 py-0.5 rounded-full whitespace-nowrap pointer-events-none">
+                Spin
+              </span>
+            </button>
+          )}
         </div>
       )}
 

@@ -132,3 +132,89 @@ export function chooseBotShot(frame: FrameState, difficulty: BotDifficulty): Sho
     power: Math.max(0.18, Math.min(0.85, bestShot.power + (Math.random() - 0.5) * powerSpread)),
   };
 }
+
+/**
+ * Computes the highest-probability legal shot angle deterministically (zero randomness)
+ * so the player's camera aligns cleanly with a sensible shot at the start of every turn
+ * instead of staring into an empty cushion from the previous shot.
+ */
+export function getSuggestedAimAngle(frame: FrameState): number {
+  const cue = frame.balls.find((b) => b.color === 'cue');
+  if (!cue || cue.potted) return 0;
+
+  // Classic opening break: line up cleanly with an unobstructed outer red in the 15-red pack
+  // (avoids clipping the blue or pink balls straight down the center line!)
+  if (frame.shotCount === 0) {
+    const outerReds = frame.balls.filter((b) => b.color === 'red' && !b.potted);
+    let chosenRed = outerReds.find((b) => b.id === 'red-15') || outerReds[0];
+    let bestBreakScore = -Infinity;
+    for (const r of outerReds) {
+      const clear = isPathClear(frame.balls, cue.x, cue.z, r.x, r.z, new Set([cue.id, r.id]));
+      const score = (clear ? 10 : 0) + Math.abs(r.z) * 2 - r.x * 0.1;
+      if (score > bestBreakScore) {
+        bestBreakScore = score;
+        chosenRed = r;
+      }
+    }
+    if (chosenRed) {
+      return Math.atan2(chosenRed.z - cue.z, chosenRed.x - cue.x);
+    }
+    return 0;
+  }
+
+  const legalColors = getLegalTargetColors(frame);
+  const targets = frame.balls.filter((b) => !b.potted && legalColors.includes(b.color));
+  if (targets.length === 0) return 0;
+
+  let bestScore = -Infinity;
+  let bestAngle: number | null = null;
+
+  for (const target of targets) {
+    for (const pocket of POCKETS) {
+      const tpx = pocket.x - target.x;
+      const tpz = pocket.z - target.z;
+      const tpDist = Math.hypot(tpx, tpz);
+      if (tpDist < 0.05) continue;
+      const tpnx = tpx / tpDist;
+      const tpnz = tpz / tpDist;
+
+      const ghostX = target.x - tpnx * BALL_DIAMETER;
+      const ghostZ = target.z - tpnz * BALL_DIAMETER;
+      const cgx = ghostX - cue.x;
+      const cgz = ghostZ - cue.z;
+      const cgDist = Math.hypot(cgx, cgz);
+      if (cgDist < 0.04) continue;
+
+      const cgnx = cgx / cgDist;
+      const cgnz = cgz / cgDist;
+      const alignment = cgnx * tpnx + cgnz * tpnz;
+      if (alignment < 0.22) continue;
+
+      const cueClear = isPathClear(frame.balls, cue.x, cue.z, ghostX, ghostZ, new Set([cue.id, target.id]));
+      const objClear = isPathClear(frame.balls, target.x, target.z, pocket.x, pocket.z, new Set([cue.id, target.id]));
+      if (!cueClear || !objClear) continue;
+
+      const valueBonus = frame.targetPhase === 'COLOR' ? target.value * 0.12 : 0;
+      const score = alignment * 3.0 - (cgDist + tpDist) * 0.65 + valueBonus;
+      if (score > bestScore) {
+        bestScore = score;
+        bestAngle = Math.atan2(cgz, cgx);
+      }
+    }
+  }
+
+  if (bestAngle !== null) return bestAngle;
+
+  // Fallback when no clear pot exists: point at nearest unobstructed legal ball
+  let chosen = targets[0];
+  let bestDist = Infinity;
+  for (const t of targets) {
+    const clear = isPathClear(frame.balls, cue.x, cue.z, t.x, t.z, new Set([cue.id, t.id]));
+    const d = Math.hypot(t.x - cue.x, t.z - cue.z) + (clear ? 0 : 10);
+    if (d < bestDist) {
+      bestDist = d;
+      chosen = t;
+    }
+  }
+  return Math.atan2(chosen.z - cue.z, chosen.x - cue.x);
+}

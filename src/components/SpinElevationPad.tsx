@@ -1,5 +1,5 @@
 import React, { useRef } from 'react';
-import { RotateCcw } from 'lucide-react';
+import { RotateCcw, X } from 'lucide-react';
 import { snookerAudio } from '../game/audio';
 
 interface SpinElevationPadProps {
@@ -8,6 +8,7 @@ interface SpinElevationPadProps {
   elevationDeg: number;
   onSpinChange: (spinX: number, spinY: number) => void;
   onElevationChange: (deg: number) => void;
+  onClose?: () => void;
   disabled?: boolean;
 }
 
@@ -17,6 +18,7 @@ export const SpinElevationPad: React.FC<SpinElevationPadProps> = ({
   elevationDeg,
   onSpinChange,
   onElevationChange,
+  onClose,
   disabled = false,
 }) => {
   const padRef = useRef<HTMLDivElement>(null);
@@ -52,24 +54,36 @@ export const SpinElevationPad: React.FC<SpinElevationPadProps> = ({
   const tipPctY = 50 - spinY * 36;
 
   return (
-    <div className="bg-[#0e1712]/88 backdrop-blur-md border border-[#d4af37]/30 rounded-2xl p-3 shadow-2xl w-[184px] sm:w-[196px]">
+    <div className="bg-[#0e1712]/90 backdrop-blur-md border border-[#d4af37]/35 rounded-2xl p-3 shadow-2xl w-[184px] sm:w-[196px]">
       <div className="flex items-center justify-between mb-2">
         <span className="text-[10px] font-semibold uppercase tracking-[0.14em] text-[#d4af37]">
-          Cue Tip Spin
+          Spin &amp; Angle
         </span>
-        <button
-          type="button"
-          onClick={() => {
-            snookerAudio.playChalk();
-            onSpinChange(0, 0);
-            onElevationChange(0);
-          }}
-          disabled={disabled}
-          className="text-[10px] text-[#c7c0b0] hover:text-white flex items-center gap-1 disabled:opacity-40 cursor-pointer"
-          title="Center tip & level cue"
-        >
-          <RotateCcw className="w-3 h-3" /> Reset
-        </button>
+        <div className="flex items-center gap-1.5">
+          <button
+            type="button"
+            onClick={() => {
+              snookerAudio.playChalk();
+              onSpinChange(0, 0);
+              onElevationChange(0);
+            }}
+            disabled={disabled}
+            className="text-[10px] text-[#c7c0b0] hover:text-white flex items-center gap-0.5 disabled:opacity-40 cursor-pointer"
+            title="Center tip & level cue"
+          >
+            <RotateCcw className="w-3 h-3" /> Reset
+          </button>
+          {onClose && (
+            <button
+              type="button"
+              onClick={onClose}
+              className="w-5 h-5 rounded-md bg-white/10 hover:bg-white/20 flex items-center justify-center text-[#e5e0d4] cursor-pointer"
+              title="Hide Spin & Angle panel"
+            >
+              <X className="w-3 h-3" />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Interactive Cue Ball Face */}
