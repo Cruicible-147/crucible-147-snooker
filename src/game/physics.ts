@@ -617,6 +617,24 @@ export function stepPhysics(
     a.wy -= transfer;
     b.wy += transfer;
 
+    // Authentic phenolic ball-to-ball normal-plane friction:
+    // transfers a gentle realistic portion of overspin/roll into the struck ball so post-collision
+    // speed transitions smoothly into roll instead of skidding abruptly, while keeping cut angle exact!
+    if (velAlongNormal > 0.12) {
+      const nRollA = a.wx * nz - a.wz * nx;
+      const nRollB = b.wx * nz - b.wz * nx;
+      const rollExchange = (nRollA - nRollB) * 0.06;
+      const retain = 0.96; // slight contact scrub damping on colliding balls
+      const nextA = nRollA * retain - rollExchange;
+      const nextB = nRollB * retain + rollExchange;
+      const dA = nextA - nRollA;
+      const dB = nextB - nRollB;
+      a.wx += dA * nz;
+      a.wz -= dA * nx;
+      b.wx += dB * nz;
+      b.wz -= dB * nx;
+    }
+
     // Notify at the exact contact positions (before advancing remainingDt!)
     callbacks?.onBallCollision?.(velAlongNormal, a, b);
 

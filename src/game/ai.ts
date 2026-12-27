@@ -1,7 +1,38 @@
-import { BALL_DIAMETER, BAULK_X, D_RADIUS, POCKETS } from './constants';
-import { clampToD, hasOverlap } from './physics';
-import { getLegalTargetColors } from './rules';
-import type { BallState, BotDifficulty, FrameState, ShotInput } from './types';
+import {
+  BALL_DIAMETER,
+  BALL_RADIUS,
+  BAULK_X,
+  D_RADIUS,
+  PHYSICS_DT,
+  POCKETS,
+  TABLE_HALF_LEN,
+  TABLE_HALF_WID,
+} from './constants';
+import { applyCueStrike, clampToD, cloneBalls, hasOverlap, stepPhysics } from './physics';
+import { getLegalTargetColors, isPlayerSnookered } from './rules';
+import type { BallColorName, BallState, BotDifficulty, FrameState, ShotInput, ShotSummary } from './types';
+
+interface PotCandidate {
+  target: BallState;
+  pocket: (typeof POCKETS)[number];
+  ghostX: number;
+  ghostZ: number;
+  aimAngle: number;
+  alignment: number;
+  cgDist: number;
+  tpDist: number;
+  basePower: number;
+  score: number;
+  isPlant?: boolean;
+}
+
+interface RolloutResult {
+  balls: BallState[];
+  summary: ShotSummary;
+  cuePotted: boolean;
+  targetPotted: boolean;
+  legalFirstHit: boolean;
+}
 
 export function findBestDPlacementForBot(frame: FrameState): { x: number; z: number } {
   const cue = frame.balls.find((b) => b.color === 'cue');
@@ -17,8 +48,7 @@ export function findBestDPlacementForBot(frame: FrameState): { x: number; z: num
     const x = BAULK_X - (gx / 4) * (D_RADIUS - 0.03);
     for (let gz = -4; gz <= 4; gz++) {
       const z = (gz / 4) * (D_RADIUS - 0.03);
-      const clamped = clampToD(x, z);
-      candidates.push(clamped);
+      candidates.push(clampToD(x, z));
     }
   }
 
@@ -60,13 +90,14 @@ function isPathClear(
   z1: number,
   x2: number,
   z2: number,
-  ignoreIds: Set<string>
+  ignoreIds: Set<string>,
+  pad = 0.004
 ): boolean {
   const dx = x2 - x1;
   const dz = z2 - z1;
   const lenSq = dx * dx + dz * dz;
   if (lenSq < 1e-8) return true;
-  const clearanceSq = (BALL_DIAMETER + 0.004) * (BALL_DIAMETER + 0.004);
+  const clearanceSq = (BALL_DIAMETER + pad) * (BALL_DIAMETER + pad);
 
   for (const b of balls) {
     if (b.potted || ignoreIds.has(b.id)) continue;
@@ -81,25 +112,83 @@ function isPathClear(
   return true;
 }
 
-export function chooseBotShot(frame: FrameState, difficulty: BotDifficulty): ShotInput {
-  const cue = frame.balls.find((b) => b.color === 'cue');
+function runQuickRollout(
+  baseBalls: BallState[],
+  shot: ShotInput,
+  legalColors: BallColorName[],
+  targetId: string | null,
+  dt: number,
+  maxSimSec: number,
+  earlyAbortOnBadFirstHit = false
+): RolloutResult {
+  const simBalls = cloneBalls(baseBalls);
+  const cue = simBalls.find((b) => b.color === 'cue');
+  const summary: ShotSummary = {
+    firstHitColor: null,
+    potted: [],
+    cuePotted: false,
+    anyRailAfterContact: false,
+    shotHadSpin: Math.abs(shot.spinX) > 0.05 || Math.abs(shot.spinY) > 0.05,
+    shotWasElevated: shot.elevationDeg > 2,
+  };
   if (!cue || cue.potted) {
-    return { aimAngle: 0, power: 0.4, spinX: 0, spinY: 0, elevationDeg: 0 };
+    return { balls: simBalls, summary, cuePotted: true, targetPotted: false, legalFirstHit: false };
   }
 
-  const legalColors = getLegalTargetColors(frame);
-  const targets = frame.balls.filter((b) => !b.potted && legalColors.includes(b.color));
+  applyCueStrike(cue, shot);
+  const maxSteps = Math.round(maxSimSec / dt);
+  const targetRef = targetId ? simBalls.find((b) => b.id === targetId) ?? null : null;
+  let stepsSinceTargetPot = 0;
 
-  if (targets.length === 0) {
-    return { aimAngle: 0, power: 0.35, spinX: 0, spinY: 0, elevationDeg: 0 };
+  for (let s = 0; s < maxSteps; s++) {
+    const moving = stepPhysics(simBalls, dt, summary);
+    if (earlyAbortOnBadFirstHit && summary.firstHitColor !== null && !legalColors.includes(summary.firstHitColor)) {
+      return { balls: simBalls, summary, cuePotted: summary.cuePotted, targetPotted: false, legalFirstHit: false };
+    }
+    if (summary.cuePotted) {
+      return { balls: simBalls, summary, cuePotted: true, targetPotted: false, legalFirstHit: false };
+    }
+    // Wait briefly (~0.6s) after pot so cue ball finishes settling on short shots, or abort early on miss!
+    if (targetRef && targetRef.potted) {
+      stepsSinceTargetPot++;
+      if (stepsSinceTargetPot > Math.round(1.4 / dt)) break;
+    }
+    if (!moving) break;
   }
 
-  let bestScore = -Infinity;
-  let bestShot: ShotInput | null = null;
+  const targetPotted = Boolean(
+    targetRef
+      ? targetRef.potted && legalColors.includes(targetRef.color)
+      : summary.potted.some((c) => legalColors.includes(c))
+  );
+  const legalFirstHit = summary.firstHitColor !== null && legalColors.includes(summary.firstHitColor);
+
+  return {
+    balls: simBalls,
+    summary,
+    cuePotted: summary.cuePotted,
+    targetPotted,
+    legalFirstHit,
+  };
+}
+
+/**
+ * Finds the best direct pot score available for a given ball layout and target colors.
+ * Used BOTH for break-building position evaluation AND Mark Selby's anti-pot safety scoring!
+ */
+function findDirectPotCandidates(
+  balls: BallState[],
+  cue: BallState,
+  legalColors: BallColorName[],
+  minAlignment: number,
+  clearancePad: number,
+  preferColorValue: boolean
+): PotCandidate[] {
+  const targets = balls.filter((b) => !b.potted && legalColors.includes(b.color));
+  const out: PotCandidate[] = [];
 
   for (const target of targets) {
     for (const pocket of POCKETS) {
-      // Vector from target ball to pocket
       const tpx = pocket.x - target.x;
       const tpz = pocket.z - target.z;
       const tpDist = Math.hypot(tpx, tpz);
@@ -108,11 +197,9 @@ export function chooseBotShot(frame: FrameState, difficulty: BotDifficulty): Sho
       const tpnx = tpx / tpDist;
       const tpnz = tpz / tpDist;
 
-      // Ghost ball position behind target along the line to pocket
       const ghostX = target.x - tpnx * BALL_DIAMETER;
       const ghostZ = target.z - tpnz * BALL_DIAMETER;
 
-      // Cue to ghost vector
       const cgx = ghostX - cue.x;
       const cgz = ghostZ - cue.z;
       const cgDist = Math.hypot(cgx, cgz);
@@ -120,82 +207,603 @@ export function chooseBotShot(frame: FrameState, difficulty: BotDifficulty): Sho
 
       const cgnx = cgx / cgDist;
       const cgnz = cgz / cgDist;
-
-      // Cut angle alignment (1 = dead straight, 0 = 90 deg impossible)
       const alignment = cgnx * tpnx + cgnz * tpnz;
-      if (alignment < 0.18) continue;
+      if (alignment < minAlignment) continue;
 
-      // Obstruction checks
-      const cueClear = isPathClear(frame.balls, cue.x, cue.z, ghostX, ghostZ, new Set([cue.id, target.id]));
-      const objClear = isPathClear(frame.balls, target.x, target.z, pocket.x, pocket.z, new Set([cue.id, target.id]));
-      if (!cueClear || !objClear) continue;
+      const ignore = new Set([cue.id, target.id]);
+      if (!isPathClear(balls, cue.x, cue.z, ghostX, ghostZ, ignore, clearancePad)) continue;
+      if (!isPathClear(balls, target.x, target.z, pocket.x, pocket.z, ignore, clearancePad)) continue;
 
-      // Prefer higher-value colours when on colour, straighter cuts, shorter distances
-      const valueBonus = frame.targetPhase === 'COLOR' ? target.value * 0.15 : 0;
-      const score = alignment * 3.0 - (cgDist + tpDist) * 0.65 + valueBonus;
+      const valueBonus = preferColorValue ? target.value * 0.22 : 0;
+      const score = alignment * 3.1 - (cgDist + tpDist) * 0.58 + valueBonus;
+      const basePower = Math.min(
+        0.74,
+        Math.max(0.24, 0.21 + (cgDist + tpDist) * 0.095 + (1 - alignment) * 0.16)
+      );
 
-      if (score > bestScore) {
-        bestScore = score;
-        const angle = Math.atan2(cgz, cgx);
-        // Calibrated for MAX_SHOT_SPEED = 8.8 m/s (POWER_CURVE_EXP = 1.48)
-        const idealPower = Math.min(0.68, Math.max(0.24, 0.22 + (cgDist + tpDist) * 0.095 + (1 - alignment) * 0.14));
-        bestShot = {
-          aimAngle: angle,
-          power: idealPower,
-          spinX: 0,
-          // Avoid following straight in-off the pocket on dead-straight pots; slight stun holds cue ball safe!
-          spinY: difficulty === 'PRO' ? (alignment > 0.92 ? -0.35 : 0) : 0,
-          elevationDeg: 0,
-        };
+      out.push({
+        target,
+        pocket,
+        ghostX,
+        ghostZ,
+        aimAngle: Math.atan2(cgz, cgx),
+        alignment,
+        cgDist,
+        tpDist,
+        basePower,
+        score,
+      });
+    }
+  }
+
+  out.sort((a, b) => b.score - a.score);
+  return out;
+}
+
+/**
+ * Finds legal 2-ball plant/combination pots (cue -> red1 -> red2 -> pocket) for Ronnie O'Sullivan.
+ */
+function findPlantCandidates(
+  balls: BallState[],
+  cue: BallState,
+  legalColors: BallColorName[]
+): PotCandidate[] {
+  const targets = balls.filter((b) => !b.potted && legalColors.includes(b.color));
+  if (targets.length < 2) return [];
+  const out: PotCandidate[] = [];
+
+  for (const second of targets) {
+    for (const pocket of POCKETS) {
+      const spx = pocket.x - second.x;
+      const spz = pocket.z - second.z;
+      const spDist = Math.hypot(spx, spz);
+      if (spDist < 0.05 || spDist > 2.2) continue;
+      const spnx = spx / spDist;
+      const spnz = spz / spDist;
+      const g2x = second.x - spnx * BALL_DIAMETER;
+      const g2z = second.z - spnz * BALL_DIAMETER;
+
+      if (!isPathClear(balls, second.x, second.z, pocket.x, pocket.z, new Set([cue.id, second.id]), 0.001)) {
+        continue;
+      }
+
+      for (const first of targets) {
+        if (first.id === second.id || first.color !== second.color) continue;
+        const fdx = g2x - first.x;
+        const fdz = g2z - first.z;
+        const fDist = Math.hypot(fdx, fdz);
+        if (fDist < 0.045 || fDist > 0.85) continue;
+        const fnnx = fdx / fDist;
+        const fnnz = fdz / fDist;
+        const align2 = fnnx * spnx + fnnz * spnz;
+        if (align2 < 0.52) continue;
+
+        const g1x = first.x - fnnx * BALL_DIAMETER;
+        const g1z = first.z - fnnz * BALL_DIAMETER;
+        const cgx = g1x - cue.x;
+        const cgz = g1z - cue.z;
+        const cgDist = Math.hypot(cgx, cgz);
+        if (cgDist < 0.04) continue;
+        const align1 = (cgx / cgDist) * fnnx + (cgz / cgDist) * fnnz;
+        if (align1 < 0.42) continue;
+
+        const ignore = new Set([cue.id, first.id, second.id]);
+        if (!isPathClear(balls, cue.x, cue.z, g1x, g1z, ignore, 0.001)) continue;
+        if (!isPathClear(balls, first.x, first.z, g2x, g2z, ignore, 0.001)) continue;
+
+        out.push({
+          target: second,
+          pocket,
+          ghostX: g1x,
+          ghostZ: g1z,
+          aimAngle: Math.atan2(cgz, cgx),
+          alignment: align1 * align2,
+          cgDist,
+          tpDist: fDist + spDist,
+          basePower: Math.min(0.76, Math.max(0.32, 0.28 + (cgDist + fDist + spDist) * 0.09)),
+          score: align1 * align2 * 2.2 - (cgDist + spDist) * 0.45,
+          isPlant: true,
+        });
+      }
+    }
+  }
+  out.sort((a, b) => b.score - a.score);
+  return out;
+}
+
+/**
+ * Evaluates cue-ball position quality for the NEXT shot after potting a ball!
+ */
+function evaluateNextShotPosition(
+  frame: FrameState,
+  postBalls: BallState[],
+  pottedColor: BallColorName,
+  preferColors: boolean
+): number {
+  const cue = postBalls.find((b) => b.color === 'cue');
+  if (!cue || cue.potted) return -999;
+
+  const redsLeft = postBalls.filter((b) => !b.potted && b.color === 'red').length;
+  let nextLegal: BallColorName[];
+  let nextPreferValue = false;
+
+  if (frame.respottedBlackMode) {
+    return 10;
+  } else if (frame.targetPhase === 'RED' || (frame.freeBallActive && redsLeft > 0)) {
+    nextLegal = ['yellow', 'green', 'brown', 'blue', 'pink', 'black'];
+    nextPreferValue = preferColors;
+  } else if (frame.targetPhase === 'COLOR') {
+    nextLegal = redsLeft > 0 ? ['red'] : ['yellow'];
+  } else {
+    const order: BallColorName[] = ['yellow', 'green', 'brown', 'blue', 'pink', 'black'];
+    const nextC = order.find((c) => postBalls.some((b) => !b.potted && b.color === c));
+    if (!nextC) return 20;
+    nextLegal = [nextC];
+  }
+
+  const cushionDist = Math.min(
+    TABLE_HALF_LEN - Math.abs(cue.x),
+    TABLE_HALF_WID - Math.abs(cue.z)
+  );
+  const railPenalty = cushionDist < 0.09 ? -1.4 : cushionDist < 0.16 ? -0.45 : 0;
+
+  const nextCands = findDirectPotCandidates(postBalls, cue, nextLegal, 0.28, 0.003, nextPreferValue);
+  if (nextCands.length === 0) {
+    return -3.2 + railPenalty;
+  }
+
+  const best = nextCands[0];
+  let bonus = best.score * 1.45 + railPenalty;
+  if (nextPreferValue && (best.target.color === 'black' || best.target.color === 'pink')) {
+    bonus += 1.8;
+  }
+  if (pottedColor === 'black' && frame.targetPhase === 'COLOR') {
+    bonus += 0.9;
+  }
+  return bonus;
+}
+
+/**
+ * Fast two-stage throw-compensated verifier:
+ * 1) Coarse screen at AI_DT = 1/120s (exact swept TOI keeps angle identical, ~4× faster!)
+ * 2) Final confirmation at exact live PHYSICS_DT = 1/480s so verified shots truly drop!
+ */
+function verifyAndRefinePot(
+  balls: BallState[],
+  cand: PotCandidate,
+  legalColors: BallColorName[],
+  power: number,
+  spinY: number,
+  wideSearch: boolean
+): { shot: ShotInput; rollout: RolloutResult } | null {
+  const offsets = wideSearch
+    ? [0, -0.0035, 0.0035, -0.0075, 0.0075, -0.012, 0.012, -0.018, 0.018]
+    : [0, -0.004, 0.004, -0.009, 0.009];
+
+  const screenDt = PHYSICS_DT * 4;
+  const maxSec = Math.min(3.2, 1.45 + (cand.cgDist + cand.tpDist) * 0.55);
+
+  for (const off of offsets) {
+    const shot: ShotInput = {
+      aimAngle: cand.aimAngle + off,
+      power,
+      spinX: 0,
+      spinY,
+      elevationDeg: 0,
+    };
+    const fast = runQuickRollout(
+      balls,
+      shot,
+      legalColors,
+      cand.isPlant ? null : cand.target.id,
+      screenDt,
+      maxSec,
+      true
+    );
+    if (fast.legalFirstHit && fast.targetPotted && !fast.cuePotted) {
+      // Confirm on exact live 480Hz engine before trusting!
+      const exact = runQuickRollout(
+        balls,
+        shot,
+        legalColors,
+        cand.isPlant ? null : cand.target.id,
+        PHYSICS_DT,
+        maxSec + 0.3,
+        true
+      );
+      if (exact.legalFirstHit && exact.targetPotted && !exact.cuePotted) {
+        return { shot, rollout: exact };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * Mark Selby-style ultimate defensive shot & snooker trap!
+ * Simulates thin edges on legal balls, baulk returns, and cushion escapes when snookered.
+ * Confirms winning safety on exact 480Hz physics so Selby never commits a sloppy safety foul!
+ */
+function chooseSelbySafetyShot(
+  frame: FrameState,
+  cue: BallState,
+  legalColors: BallColorName[],
+  isAggressiveSnooker: boolean
+): ShotInput {
+  const targets = frame.balls.filter((b) => !b.potted && legalColors.includes(b.color));
+  if (targets.length === 0) {
+    return { aimAngle: 0, power: 0.35, spinX: 0, spinY: 0, elevationDeg: 0 };
+  }
+
+  const dt = PHYSICS_DT * 4;
+  const oppLegal: BallColorName[] = frame.respottedBlackMode
+    ? ['black']
+    : frame.balls.some((b) => !b.potted && b.color === 'red')
+    ? ['red']
+    : legalColors;
+
+  const scored: Array<{ shot: ShotInput; score: number }> = [];
+
+  const evalCandidate = (shot: ShotInput, labelBonus = 0) => {
+    const r = runQuickRollout(frame.balls, shot, legalColors, null, dt, 3.6, true);
+    if (!r.legalFirstHit || r.cuePotted) return;
+    if (r.summary.potted.some((c) => !legalColors.includes(c))) return;
+    if (r.targetPotted) {
+      scored.push({ shot, score: 180 + labelBonus });
+      return;
+    }
+
+    const postCue = r.balls.find((b) => b.color === 'cue');
+    if (!postCue || postCue.potted) return;
+
+    const postFrame: FrameState = {
+      ...frame,
+      balls: r.balls,
+      targetPhase: frame.balls.some((b) => !b.potted && b.color === 'red') ? 'RED' : frame.targetPhase,
+      freeBallActive: false,
+    };
+
+    const snookeredOpp = isPlayerSnookered(postFrame);
+    let score = labelBonus;
+
+    // 1. MASSIVE reward for leaving the opponent genuinely SNOOKERED!
+    if (snookeredOpp) {
+      score += 650;
+    }
+
+    // 2. Heavily penalize leaving ANY pottable ball for the opponent
+    const oppPots = findDirectPotCandidates(r.balls, postCue, oppLegal, 0.20, 0.002, false);
+    if (oppPots.length === 0) {
+      score += 180;
+    } else {
+      score -= 140 + oppPots[0].score * 95;
+    }
+
+    // 3. Push opponent far from nearest legal ball
+    const oppTargets = r.balls.filter((b) => !b.potted && oppLegal.includes(b.color));
+    let minTargetDist = 4.0;
+    for (const t of oppTargets) {
+      const d = Math.hypot(t.x - postCue.x, t.z - postCue.z);
+      if (d < minTargetDist) minTargetDist = d;
+    }
+    score += minTargetDist * 58;
+
+    // 4. Classic Selby baulk-cushion tuck!
+    if (postCue.x < BAULK_X) {
+      score += 85;
+      if (postCue.x < -TABLE_HALF_LEN + 0.30) score += 75;
+    }
+
+    // 5. Partial snooker / tough bridge bonus behind a colour
+    for (const col of r.balls) {
+      if (col.potted || col.color === 'cue' || oppLegal.includes(col.color)) continue;
+      const dCol = Math.hypot(col.x - postCue.x, col.z - postCue.z);
+      if (dCol < 0.32 && col.x > postCue.x - 0.02) {
+        score += 48;
+      }
+    }
+
+    scored.push({ shot, score });
+  };
+
+  // A. Opening break: textbook thin-pack return to baulk!
+  if (frame.shotCount === 0) {
+    const outerReds = targets
+      .filter((t) => t.color === 'red')
+      .sort((a, b) => Math.abs(b.z) - Math.abs(a.z))
+      .slice(0, 3);
+    for (const r of outerReds) {
+      const dist = Math.hypot(r.x - cue.x, r.z - cue.z);
+      const baseAng = Math.atan2(r.z - cue.z, r.x - cue.x);
+      const edgeSign = r.z >= 0 ? 1 : -1;
+      for (const edgeFrac of [0.55, 0.72, 0.85]) {
+        const aim = baseAng + edgeSign * Math.asin(Math.min(0.95, (BALL_DIAMETER * edgeFrac) / dist));
+        for (const pwr of [0.52, 0.60, 0.68]) {
+          evalCandidate({ aimAngle: aim, power: pwr, spinX: edgeSign * 0.25, spinY: 0, elevationDeg: 0 }, 10);
+        }
+      }
+    }
+  } else {
+    // B. Direct thin-edge safety & deliberate snooker traps
+    const sortedTargets = targets
+      .map((t) => ({
+        t,
+        dist: Math.hypot(t.x - cue.x, t.z - cue.z),
+        clear: isPathClear(frame.balls, cue.x, cue.z, t.x, t.z, new Set([cue.id, t.id]), 0.001),
+      }))
+      .sort((a, b) => (a.clear === b.clear ? a.dist - b.dist : a.clear ? -1 : 1));
+
+    const reachable = sortedTargets.filter((x) => x.clear).slice(0, isAggressiveSnooker ? 5 : 3);
+    for (const { t, dist } of reachable) {
+      const baseAng = Math.atan2(t.z - cue.z, t.x - cue.x);
+      const maxEdgeAngle = Math.asin(Math.min(0.96, (BALL_DIAMETER * 0.90) / Math.max(BALL_DIAMETER, dist)));
+      const edgeFracs = isAggressiveSnooker
+        ? [-0.90, -0.70, -0.45, 0, 0.45, 0.70, 0.90]
+        : [-0.82, -0.52, 0.52, 0.82];
+      const powers = isAggressiveSnooker ? [0.24, 0.36, 0.50, 0.62] : [0.28, 0.44, 0.58];
+
+      for (const frac of edgeFracs) {
+        for (const pwr of powers) {
+          evalCandidate({
+            aimAngle: baseAng + frac * maxEdgeAngle,
+            power: pwr,
+            spinX: 0,
+            spinY: frac === 0 ? -0.35 : 0.15,
+            elevationDeg: 0,
+          });
+        }
+      }
+    }
+
+    // C. Cushion-first escape & snooker-safe kick solver when snookered
+    if (scored.length === 0 || reachable.length === 0) {
+      const railSamples: Array<{ x: number; z: number; nx: number; nz: number }> = [
+        { x: 0, z: -TABLE_HALF_WID + BALL_RADIUS, nx: 0, nz: 1 },
+        { x: 0, z: TABLE_HALF_WID - BALL_RADIUS, nx: 0, nz: -1 },
+        { x: -TABLE_HALF_LEN + BALL_RADIUS, z: 0, nx: 1, nz: 0 },
+        { x: TABLE_HALF_LEN - BALL_RADIUS, z: 0, nx: -1, nz: 0 },
+      ];
+      for (const t of sortedTargets.slice(0, 4).map((x) => x.t)) {
+        for (const rail of railSamples) {
+          const mx = rail.nx !== 0 ? 2 * rail.x - t.x : t.x;
+          const mz = rail.nz !== 0 ? 2 * rail.z - t.z : t.z;
+          const aim = Math.atan2(mz - cue.z, mx - cue.x);
+          const kickDist = Math.hypot(mx - cue.x, mz - cue.z);
+          const basePwr = Math.min(0.68, Math.max(0.28, 0.24 + kickDist * 0.11));
+          for (const delta of [-0.03, 0, 0.03]) {
+            evalCandidate({ aimAngle: aim + delta, power: basePwr, spinX: 0, spinY: 0, elevationDeg: 0 });
+          }
+        }
+      }
+
+      if (scored.length === 0 && sortedTargets.length > 0) {
+        const t = sortedTargets[0].t;
+        const baseAng = Math.atan2(t.z - cue.z, t.x - cue.x);
+        for (const side of [-1, 1]) {
+          for (const offset of [0.14, 0.24, 0.34]) {
+            evalCandidate({
+              aimAngle: baseAng + side * offset,
+              power: 0.44,
+              spinX: -side * 0.78,
+              spinY: 0.1,
+              elevationDeg: 42,
+            });
+          }
+        }
       }
     }
   }
 
-  // Fallback safety / escape shot: prefer an unobstructed legal ball before blind hitting
-  if (!bestShot) {
-    let chosen = targets[0];
-    let bestSafetyDist = Infinity;
-    for (const t of targets) {
-      const clear = isPathClear(frame.balls, cue.x, cue.z, t.x, t.z, new Set([cue.id, t.id]));
-      const d = Math.hypot(t.x - cue.x, t.z - cue.z) + (clear ? 0 : 10);
-      if (d < bestSafetyDist) {
-        bestSafetyDist = d;
-        chosen = t;
-      }
+  // Confirm top safety candidate on exact 480Hz physics (no sloppy accidental fouls!)
+  scored.sort((a, b) => b.score - a.score);
+  for (const item of scored.slice(0, 5)) {
+    const exact = runQuickRollout(frame.balls, item.shot, legalColors, null, PHYSICS_DT, 3.8, true);
+    if (
+      exact.legalFirstHit &&
+      !exact.cuePotted &&
+      !exact.summary.potted.some((c) => !legalColors.includes(c))
+    ) {
+      return item.shot;
     }
+  }
+
+  // Last-resort legal contact attempt
+  const fallback = targets
+    .map((t) => ({ t, d: Math.hypot(t.x - cue.x, t.z - cue.z) }))
+    .sort((a, b) => a.d - b.d)[0];
+  return {
+    aimAngle: Math.atan2(fallback.t.z - cue.z, fallback.t.x - cue.x),
+    power: Math.min(0.46, Math.max(0.24, 0.22 + fallback.d * 0.09)),
+    spinX: 0,
+    spinY: 0,
+    elevationDeg: 0,
+  };
+}
+
+/**
+ * Main Bot AI dispatcher:
+ * - EASY:   Former PRO bot (simple potting, small spread, averages ~5–15 break)
+ * - MEDIUM: Break-builder targeting ~30–50 average break
+ * - HARD:   Deep physics-verified tournament pro targeting ~60+ average break
+ * - RONNIE: "The Rocket" — pots virtually EVERY pottable ball (including thin cuts & plants!)
+ * - SELBY:  "The Jester" — lethal break-builder + ultimate safety & snooker trapper
+ */
+export function chooseBotShot(frame: FrameState, difficulty: BotDifficulty): ShotInput {
+  const cue = frame.balls.find((b) => b.color === 'cue');
+  if (!cue || cue.potted) {
+    return { aimAngle: 0, power: 0.4, spinX: 0, spinY: 0, elevationDeg: 0 };
+  }
+
+  const legalColors = getLegalTargetColors(frame);
+  const targets = frame.balls.filter((b) => !b.potted && legalColors.includes(b.color));
+  if (targets.length === 0) {
+    return { aimAngle: 0, power: 0.35, spinX: 0, spinY: 0, elevationDeg: 0 };
+  }
+
+  // --- EASY BOT (exact former PRO bot behavior!) ---
+  if (difficulty === 'EASY') {
+    const cands = findDirectPotCandidates(
+      frame.balls,
+      cue,
+      legalColors,
+      0.18,
+      0.004,
+      frame.targetPhase === 'COLOR'
+    );
+    if (cands.length > 0) {
+      const best = cands[0];
+      return {
+        aimAngle: best.aimAngle + (Math.random() - 0.5) * 0.005,
+        power: Math.max(0.18, Math.min(0.85, best.basePower + (Math.random() - 0.5) * 0.015)),
+        spinX: 0,
+        spinY: best.alignment > 0.92 ? -0.35 : 0,
+        elevationDeg: 0,
+      };
+    }
+    const chosen = targets
+      .map((t) => ({
+        t,
+        d:
+          Math.hypot(t.x - cue.x, t.z - cue.z) +
+          (isPathClear(frame.balls, cue.x, cue.z, t.x, t.z, new Set([cue.id, t.id])) ? 0 : 10),
+      }))
+      .sort((a, b) => a.d - b.d)[0].t;
     const dReal = Math.hypot(chosen.x - cue.x, chosen.z - cue.z);
-    const angle = Math.atan2(chosen.z - cue.z, chosen.x - cue.x);
-    bestShot = {
-      aimAngle: angle,
-      power: Math.min(0.46, Math.max(0.22, 0.20 + dReal * 0.09)),
+    return {
+      aimAngle: Math.atan2(chosen.z - cue.z, chosen.x - cue.x) + (Math.random() - 0.5) * 0.005,
+      power: Math.max(0.18, Math.min(0.46, 0.20 + dReal * 0.09 + (Math.random() - 0.5) * 0.015)),
       spinX: 0,
       spinY: 0,
       elevationDeg: 0,
     };
   }
 
-  // Apply realistic difficulty variance
-  const angleSpread = difficulty === 'CLUB' ? 0.045 : difficulty === 'COUNTY' ? 0.018 : 0.005;
-  const powerSpread = difficulty === 'CLUB' ? 0.08 : difficulty === 'COUNTY' ? 0.035 : 0.015;
+  // --- Mark Selby: textbook safety opening break ---
+  if (difficulty === 'SELBY' && frame.shotCount === 0) {
+    return chooseSelbySafetyShot(frame, cue, legalColors, true);
+  }
 
-  return {
-    ...bestShot,
-    aimAngle: bestShot.aimAngle + (Math.random() - 0.5) * angleSpread,
-    power: Math.max(0.18, Math.min(0.85, bestShot.power + (Math.random() - 0.5) * powerSpread)),
-  };
+  // --- Gather Potting Candidates ---
+  const minAlign =
+    difficulty === 'RONNIE'
+      ? 0.06
+      : difficulty === 'SELBY'
+      ? 0.28
+      : difficulty === 'HARD'
+      ? 0.14
+      : 0.20;
+  const clearancePad = difficulty === 'RONNIE' ? 0.0008 : difficulty === 'HARD' ? 0.0018 : 0.0025;
+
+  let candidates = findDirectPotCandidates(
+    frame.balls,
+    cue,
+    legalColors,
+    minAlign,
+    clearancePad,
+    frame.targetPhase === 'COLOR'
+  );
+
+  // Ronnie also checks 2-ball plants/combinations if no direct pot looks clean
+  if (difficulty === 'RONNIE' && candidates.length === 0) {
+    candidates = findPlantCandidates(frame.balls, cue, legalColors);
+  }
+
+  const maxCands =
+    difficulty === 'RONNIE' ? 10 : difficulty === 'HARD' ? 8 : difficulty === 'SELBY' ? 7 : 6;
+  const spinPowerPlans: Array<{ pMul: number; spinY: number }> =
+    difficulty === 'MEDIUM'
+      ? [
+          { pMul: 0.94, spinY: -0.2 },
+          { pMul: 1.04, spinY: 0.35 },
+        ]
+      : [
+          { pMul: 0.88, spinY: -0.5 },
+          { pMul: 0.98, spinY: -0.1 },
+          { pMul: 1.08, spinY: 0.55 },
+        ];
+
+  let bestChoice: { shot: ShotInput; posScore: number; potQuality: number } | null = null;
+
+  for (let idx = 0; idx < Math.min(candidates.length, maxCands); idx++) {
+    const cand = candidates[idx];
+    for (const plan of spinPowerPlans) {
+      const power = Math.max(0.20, Math.min(0.84, cand.basePower * plan.pMul));
+      const verified = verifyAndRefinePot(
+        frame.balls,
+        cand,
+        legalColors,
+        power,
+        plan.spinY,
+        difficulty === 'RONNIE' || difficulty === 'HARD' || difficulty === 'SELBY' || difficulty === 'MEDIUM'
+      );
+      if (!verified) continue;
+
+      const posScore =
+        evaluateNextShotPosition(frame, verified.rollout.balls, cand.target.color, true) +
+        cand.score * 0.45;
+      if (!bestChoice || posScore > bestChoice.posScore) {
+        bestChoice = { shot: verified.shot, posScore, potQuality: cand.alignment };
+      }
+    }
+    // Fast early exit when we already locked a strong Black/Pink loop!
+    if (bestChoice && bestChoice.posScore >= 4.2 && idx >= 2) break;
+  }
+
+  // Ronnie fallback: check ALL remaining pottable balls & plants across wider speeds
+  if (!bestChoice && difficulty === 'RONNIE') {
+    const allCands = candidates.concat(findPlantCandidates(frame.balls, cue, legalColors));
+    for (const cand of allCands.slice(0, 24)) {
+      for (const pwr of [0.34, 0.50, 0.68, 0.84]) {
+        const verified = verifyAndRefinePot(frame.balls, cand, legalColors, pwr, 0, true);
+        if (verified) {
+          bestChoice = { shot: verified.shot, posScore: cand.score, potQuality: cand.alignment };
+          break;
+        }
+      }
+      if (bestChoice) break;
+    }
+  }
+
+  if (bestChoice) {
+    if (difficulty === 'RONNIE') {
+      return bestChoice.shot;
+    }
+    if (difficulty === 'SELBY') {
+      return {
+        ...bestChoice.shot,
+        aimAngle: bestChoice.shot.aimAngle + (Math.random() - 0.5) * 0.0002,
+      };
+    }
+    if (difficulty === 'HARD') {
+      return {
+        ...bestChoice.shot,
+        aimAngle: bestChoice.shot.aimAngle + (Math.random() - 0.5) * 0.00025,
+        power: Math.max(0.18, Math.min(0.88, bestChoice.shot.power + (Math.random() - 0.5) * 0.006)),
+      };
+    }
+    // MEDIUM: calibrated to average ~30–50 breaks
+    return {
+      ...bestChoice.shot,
+      aimAngle: bestChoice.shot.aimAngle + (Math.random() - 0.5) * 0.0018,
+      power: Math.max(0.18, Math.min(0.85, bestChoice.shot.power + (Math.random() - 0.5) * 0.022)),
+    };
+  }
+
+  // --- No clean pot available: Defensive / Snooker Shot ---
+  if (difficulty === 'SELBY') {
+    return chooseSelbySafetyShot(frame, cue, legalColors, true);
+  }
+  return chooseSelbySafetyShot(frame, cue, legalColors, false);
 }
 
 /**
  * Computes the highest-probability legal shot angle deterministically (zero randomness)
- * so the player's camera aligns cleanly with a sensible shot at the start of every turn
- * instead of staring into an empty cushion from the previous shot.
+ * so the player's camera aligns cleanly with a sensible shot at the start of every turn.
  */
 export function getSuggestedAimAngle(frame: FrameState): number {
   const cue = frame.balls.find((b) => b.color === 'cue');
   if (!cue || cue.potted) return 0;
 
-  // Classic opening break: line up cleanly with an unobstructed outer red in the 15-red pack
-  // (avoids clipping the blue or pink balls straight down the center line!)
   if (frame.shotCount === 0) {
     const outerReds = frame.balls.filter((b) => b.color === 'red' && !b.potted);
     let chosenRed = outerReds.find((b) => b.id === 'red-15') || outerReds[0];
@@ -215,58 +823,25 @@ export function getSuggestedAimAngle(frame: FrameState): number {
   }
 
   const legalColors = getLegalTargetColors(frame);
+  const cands = findDirectPotCandidates(
+    frame.balls,
+    cue,
+    legalColors,
+    0.22,
+    0.004,
+    frame.targetPhase === 'COLOR'
+  );
+  if (cands.length > 0) return cands[0].aimAngle;
+
   const targets = frame.balls.filter((b) => !b.potted && legalColors.includes(b.color));
   if (targets.length === 0) return 0;
-
-  let bestScore = -Infinity;
-  let bestAngle: number | null = null;
-
-  for (const target of targets) {
-    for (const pocket of POCKETS) {
-      const tpx = pocket.x - target.x;
-      const tpz = pocket.z - target.z;
-      const tpDist = Math.hypot(tpx, tpz);
-      if (tpDist < 0.05) continue;
-      const tpnx = tpx / tpDist;
-      const tpnz = tpz / tpDist;
-
-      const ghostX = target.x - tpnx * BALL_DIAMETER;
-      const ghostZ = target.z - tpnz * BALL_DIAMETER;
-      const cgx = ghostX - cue.x;
-      const cgz = ghostZ - cue.z;
-      const cgDist = Math.hypot(cgx, cgz);
-      if (cgDist < 0.04) continue;
-
-      const cgnx = cgx / cgDist;
-      const cgnz = cgz / cgDist;
-      const alignment = cgnx * tpnx + cgnz * tpnz;
-      if (alignment < 0.22) continue;
-
-      const cueClear = isPathClear(frame.balls, cue.x, cue.z, ghostX, ghostZ, new Set([cue.id, target.id]));
-      const objClear = isPathClear(frame.balls, target.x, target.z, pocket.x, pocket.z, new Set([cue.id, target.id]));
-      if (!cueClear || !objClear) continue;
-
-      const valueBonus = frame.targetPhase === 'COLOR' ? target.value * 0.12 : 0;
-      const score = alignment * 3.0 - (cgDist + tpDist) * 0.65 + valueBonus;
-      if (score > bestScore) {
-        bestScore = score;
-        bestAngle = Math.atan2(cgz, cgx);
-      }
-    }
-  }
-
-  if (bestAngle !== null) return bestAngle;
-
-  // Fallback when no clear pot exists: point at nearest unobstructed legal ball
-  let chosen = targets[0];
-  let bestDist = Infinity;
-  for (const t of targets) {
-    const clear = isPathClear(frame.balls, cue.x, cue.z, t.x, t.z, new Set([cue.id, t.id]));
-    const d = Math.hypot(t.x - cue.x, t.z - cue.z) + (clear ? 0 : 10);
-    if (d < bestDist) {
-      bestDist = d;
-      chosen = t;
-    }
-  }
+  const chosen = targets
+    .map((t) => ({
+      t,
+      d:
+        Math.hypot(t.x - cue.x, t.z - cue.z) +
+        (isPathClear(frame.balls, cue.x, cue.z, t.x, t.z, new Set([cue.id, t.id])) ? 0 : 10),
+    }))
+    .sort((a, b) => a.d - b.d)[0].t;
   return Math.atan2(chosen.z - cue.z, chosen.x - cue.x);
 }

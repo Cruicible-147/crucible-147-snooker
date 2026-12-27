@@ -38,6 +38,7 @@ import {
 } from './game/multiplayer';
 import { applyCueStrike, clampToD, hasOverlap, predictShot, stepPhysics } from './game/physics';
 import {
+  BOT_DISPLAY_NAMES,
   createNewFrame,
   getBallOnLabel,
   getLegalTargetColors,
@@ -68,7 +69,7 @@ const DEFAULT_SHOT: ShotInput = {
 
 export function App() {
   const [frame, setFrame] = useState<FrameState>(() => ({
-    ...createNewFrame('BOT', 'CLUB'),
+    ...createNewFrame('BOT', 'EASY'),
     phase: 'MENU',
   }));
   const [shotInput, setShotInput] = useState<ShotInput>(DEFAULT_SHOT);
@@ -84,7 +85,7 @@ export function App() {
   const [freePlacement, setFreePlacement] = useState(false);
   const [history, setHistory] = useState<HistorySnapshot[]>([]);
   const [showOnlineModal, setShowOnlineModal] = useState(false);
-  const [selectedBotDiff, setSelectedBotDiff] = useState<BotDifficulty>('CLUB');
+  const [selectedBotDiff, setSelectedBotDiff] = useState<BotDifficulty>('EASY');
   const prevPhaseRef = useRef(frame.phase);
   const prevPlayerRef = useRef(frame.currentPlayer);
 
@@ -291,7 +292,7 @@ export function App() {
     (msg: NetMessage) => {
       const curr = frameRef.current;
       if (msg.type === 'JOIN' && mpRef.current?.role === 'HOST') {
-        const fresh = createNewFrame('ONLINE_1V1', 'CLUB', [
+        const fresh = createNewFrame('ONLINE_1V1', 'EASY', [
           playerName.trim() || 'Host',
           msg.name || 'Friend',
         ]);
@@ -405,7 +406,7 @@ export function App() {
       snookerAudio.unlock();
       if (mode === 'ONLINE_1V1') {
         if (mpRef.current?.role === 'HOST') {
-          const fresh = createNewFrame('ONLINE_1V1', 'CLUB', frameRef.current.playerNames);
+          const fresh = createNewFrame('ONLINE_1V1', 'EASY', frameRef.current.playerNames);
           ballsRef.current = fresh.balls.map((b) => ({ ...b }));
           simActiveRef.current = false;
           setShotInput(DEFAULT_SHOT);
@@ -502,6 +503,11 @@ export function App() {
       return;
     }
 
+    const thinkDelay =
+      frame.botDifficulty === 'RONNIE' ? 420 : frame.botDifficulty === 'SELBY' ? 1050 : 750;
+    const fireDelay =
+      frame.botDifficulty === 'RONNIE' ? 380 : frame.botDifficulty === 'SELBY' ? 720 : 580;
+
     let fireTimer: number | null = null;
     const thinkTimer = window.setTimeout(() => {
       const liveFrame = frameRef.current;
@@ -544,8 +550,8 @@ export function App() {
           ...current,
           balls: ballsRef.current.map((b) => ({ ...b })),
         });
-      }, 650);
-    }, 850);
+      }, fireDelay);
+    }, thinkDelay);
 
     return () => {
       window.clearTimeout(thinkTimer);
@@ -1248,24 +1254,55 @@ export function App() {
               shots, fine-tune aim wheel, full rules engine, and zero paywalls.
             </p>
 
-            {/* Bot Difficulty Selector */}
+            {/* Opponent Selector */}
             <div className="mb-5">
               <div className="text-[10px] uppercase tracking-[0.16em] text-[#d4af37] font-semibold mb-2">
-                Bot Difficulty
+                Choose Opponent
               </div>
-              <div className="grid grid-cols-3 gap-2">
-                {(['CLUB', 'COUNTY', 'PRO'] as BotDifficulty[]).map((diff) => (
+              <div className="grid grid-cols-3 gap-2 mb-2">
+                {(
+                  [
+                    { id: 'EASY', label: 'Easy', sub: 'Casual play' },
+                    { id: 'MEDIUM', label: 'Medium', sub: '30–50 break' },
+                    { id: 'HARD', label: 'Hard', sub: '60+ break' },
+                  ] as Array<{ id: BotDifficulty; label: string; sub: string }>
+                ).map((opt) => (
                   <button
-                    key={diff}
+                    key={opt.id}
                     type="button"
-                    onClick={() => setSelectedBotDiff(diff)}
-                    className={`py-2 rounded-xl text-xs font-semibold border transition cursor-pointer ${
-                      selectedBotDiff === diff
+                    onClick={() => setSelectedBotDiff(opt.id)}
+                    className={`py-2 px-1.5 rounded-xl border transition cursor-pointer text-center ${
+                      selectedBotDiff === opt.id
                         ? 'bg-[#d4af37]/25 border-[#d4af37] text-[#fff4d1]'
                         : 'bg-black/25 border-white/10 text-[#b5bfb8] hover:border-white/25'
                     }`}
                   >
-                    {diff[0] + diff.slice(1).toLowerCase()}
+                    <div className="text-xs font-bold leading-tight">{opt.label}</div>
+                    <div className="text-[9px] opacity-75 mt-0.5">{opt.sub}</div>
+                  </button>
+                ))}
+              </div>
+              <div className="grid grid-cols-2 gap-2">
+                {(
+                  [
+                    { id: 'RONNIE', label: "Ronnie O'Sullivan", sub: 'The Rocket · Pots everything' },
+                    { id: 'SELBY', label: 'Mark Selby', sub: 'Ultimate safety & snookers' },
+                  ] as Array<{ id: BotDifficulty; label: string; sub: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    type="button"
+                    onClick={() => setSelectedBotDiff(opt.id)}
+                    className={`py-2 px-2.5 rounded-xl border transition cursor-pointer text-center ${
+                      selectedBotDiff === opt.id
+                        ? opt.id === 'RONNIE'
+                          ? 'bg-red-500/20 border-red-400 text-red-100'
+                          : 'bg-sky-500/20 border-sky-400 text-sky-100'
+                        : 'bg-black/25 border-white/10 text-[#b5bfb8] hover:border-white/25'
+                    }`}
+                  >
+                    <div className="text-xs font-bold leading-tight">{opt.label}</div>
+                    <div className="text-[9px] opacity-80 mt-0.5">{opt.sub}</div>
                   </button>
                 ))}
               </div>
@@ -1279,7 +1316,7 @@ export function App() {
                 className="p-4 rounded-2xl bg-gradient-to-br from-[#e5c158] to-[#b58d1b] text-[#101712] text-left hover:brightness-105 transition shadow-xl cursor-pointer"
               >
                 <Bot className="w-5 h-5 mb-2" />
-                <div className="font-bold text-base">Vs {selectedBotDiff[0] + selectedBotDiff.slice(1).toLowerCase()} Bot</div>
+                <div className="font-bold text-base">Vs {BOT_DISPLAY_NAMES[selectedBotDiff]}</div>
                 <div className="text-xs opacity-80">Full match · 15 reds + colours</div>
               </button>
 

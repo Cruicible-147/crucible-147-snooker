@@ -17,15 +17,23 @@ import type {
   ShotSummary,
 } from './types';
 
+export const BOT_DISPLAY_NAMES: Record<BotDifficulty, string> = {
+  EASY: 'Easy Bot',
+  MEDIUM: 'Medium Bot',
+  HARD: 'Hard Bot',
+  RONNIE: "Ronnie O'Sullivan",
+  SELBY: 'Mark Selby',
+};
+
 export function createNewFrame(
   mode: GameMode,
-  botDifficulty: BotDifficulty = 'CLUB',
+  botDifficulty: BotDifficulty = 'EASY',
   playerNames?: [string, string]
 ): FrameState {
   const names: [string, string] =
     playerNames ??
     (mode === 'BOT'
-      ? ['Player 1', `${botDifficulty[0]}${botDifficulty.slice(1).toLowerCase()} Bot`]
+      ? ['Player 1', BOT_DISPLAY_NAMES[botDifficulty]]
       : mode === 'PRACTICE'
       ? ['Practice', 'Solo']
       : ['Player 1', 'Player 2']);
@@ -318,11 +326,26 @@ export function resolveShot(prevFrame: FrameState, summary: ShotSummary): FrameS
 
   const p = frame.currentPlayer;
   const opp: 0 | 1 = p === 0 ? 1 : 0;
-  const legalColors = getLegalTargetColors(frame);
-  const redsLeftBefore = prevFrame.balls.filter((b) => !b.potted && b.color === 'red').length;
-  const pointsBefore = getPointsRemaining(prevFrame);
-  const snookersRequiredBefore = Math.abs(prevFrame.scores[0] - prevFrame.scores[1]) > pointsBefore;
+  const pottedRedsThisShot = summary.potted.filter((c) => c === 'red').length;
+  // IMPORTANT: prevFrame.balls already reflects post-shot potted flags when called from App.tsx!
+  // Add back reds potted during THIS shot so potting the final red never turns into a false foul!
+  const redsLeftBefore = getRedsRemaining(frame.balls) + pottedRedsThisShot;
   const clearanceColorBefore = getExpectedClearanceColor(prevFrame);
+  const legalColors: BallColorName[] = prevFrame.respottedBlackMode
+    ? ['black']
+    : prevFrame.targetPhase === 'RED' && redsLeftBefore > 0
+    ? prevFrame.freeBallActive
+      ? ['red', ...COLOR_ORDER]
+      : ['red']
+    : prevFrame.targetPhase === 'COLOR'
+    ? prevFrame.nominatedColor
+      ? [prevFrame.nominatedColor]
+      : [...COLOR_ORDER]
+    : prevFrame.freeBallActive
+    ? [clearanceColorBefore, ...COLOR_ORDER]
+    : [clearanceColorBefore];
+  const pointsBefore = getPointsRemaining({ ...prevFrame, balls: frame.balls }) + pottedRedsThisShot * 8;
+  const snookersRequiredBefore = Math.abs(prevFrame.scores[0] - prevFrame.scores[1]) > pointsBefore;
 
   // Free Practice Mode: never penalize, just score & respot cue/colors cleanly
   if (frame.mode === 'PRACTICE') {

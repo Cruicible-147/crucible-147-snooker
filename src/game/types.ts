@@ -34,7 +34,7 @@ export interface ShotInput {
 }
 
 export type GameMode = 'PRACTICE' | 'BOT' | 'LOCAL_1V1' | 'ONLINE_1V1';
-export type BotDifficulty = 'CLUB' | 'COUNTY' | 'PRO';
+export type BotDifficulty = 'EASY' | 'MEDIUM' | 'HARD' | 'RONNIE' | 'SELBY';
 export type CameraMode = 'PLAYER' | 'OVERHEAD' | 'MASSE';
 export type TargetPhase = 'RED' | 'COLOR' | 'COLOR_CLEARANCE' | 'RESPOTTED_BLACK';
 
